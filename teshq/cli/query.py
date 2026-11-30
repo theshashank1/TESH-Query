@@ -1,4 +1,5 @@
 import time
+from typing import Optional
 import warnings
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from teshq.config.loader import get_database_url as get_db_url
 from teshq.config.paths import get_schema_path
 from teshq.core.engine import TeshEngine
 from teshq.core.exceptions import TeshqConfigurationError
+from teshq.core.query import execute_sql_query
 from teshq.core.validation import CLIValidator, ValidationError
 from teshq.telemetry.events import track_command, track_error, track_feature
 from teshq.utils.output import QueryResult
@@ -82,6 +84,25 @@ PANEL_EXPORT = "📤 Export & Output Files"
 PANEL_EXECUTION = "⚡ Execution & Query Controls"
 PANEL_ROUTING = "🤖 Model & Inference Routing"
 PANEL_DIAGNOSTICS = "⚙️ Diagnostics & Logging"
+
+
+def _make_progress_callback(status_obj):
+    """Build a progress callback that updates a Rich status spinner safely."""
+    def _on_progress(_idx, name, detail=None):
+        detail_str = f" [dim italic]({detail})[/dim italic]" if detail else ""
+        msg = f"[{Colors.PRIMARY}]{name}[/{Colors.PRIMARY}]{detail_str}"
+        if hasattr(status_obj, "update"):
+            status_obj.update(msg)
+
+    return _on_progress
+
+
+def _resolve_target_execution_url(engine: TeshEngine, connection: Optional[str], fallback_url: Optional[str]) -> str:
+    """Resolve the effective database URL for executing confirmed SQL."""
+    if connection:
+        from teshq.core.connection import connection_manager
+        return connection_manager.get_named_connection(connection).db_url
+    return getattr(engine, "db_url", None) or getattr(engine, "_db_url", None) or fallback_url or ""
 
 
 @app.command(
@@ -224,8 +245,8 @@ def process_nl_query(
     # --schema-preview: print compressed schema and exit (no LLM needed)
     if schema_preview:
         try:
-            engine = TeshEngine(provider=provider_override)
-            preview = engine.get_schema_preview(natural_language_request)
+            engine = TeshEngine(provider=provider_override, connection_name=connection)
+            preview = engine.get_schema_preview(natural_language_request, connection=connection)
             info("📋 Compressed schema sent to LLM:")
             from rich.console import Console
 
@@ -234,6 +255,14 @@ def process_nl_query(
             handle_error(e, "Schema Preview", show_traceback=True)
             raise typer.Exit(code=1)
         raise typer.Exit(code=0)
+
+    if limit is not None and limit < 1:
+        handle_error(
+            ValidationError("Row limit must be at least 1.", "limit"),
+            "Parameter Validation",
+            suggest_action="Provide a positive integer for --limit / -n.",
+        )
+        raise typer.Exit(1)
 
     start_time = time.time()
 
@@ -267,15 +296,19 @@ def process_nl_query(
 
         # Validate save paths if provided
         save_options = [
-            (save_csv, "csv"),
-            (save_excel, "excel"),
-            (save_sqlite, "sqlite"),
-            (save_parquet, "parquet"),
+            (save_csv, "csv", ".csv"),
+            (save_excel, "excel", ".xlsx"),
+            (save_sqlite, "sqlite", ".db"),
+            (save_parquet, "parquet", ".parquet"),
         ]
 
-        for save_path, format_type in save_options:
+        for save_path, format_type, default_ext in save_options:
             if save_path:
-                is_valid, validation_message = CLIValidator.validate_save_path(save_path, format_type)
+                # Allow extensionless bare filenames (auto-suffixed downstream by resolve_output_path)
+                path_to_validate = (
+                    save_path if Path(save_path).suffix else f"{save_path}{default_ext}"
+                )
+                is_valid, validation_message = CLIValidator.validate_save_path(path_to_validate, format_type)
                 if not is_valid:
                     if logging_active:
                         cli_logger.log_error(f"Save path validation failed for {format_type}", validation_message)
@@ -291,20 +324,21 @@ def process_nl_query(
             engine = TeshEngine(db_url=db_url_val, provider=provider_override, connection_name=connection)
 
         dialect_name = getattr(engine, "_dialect", "SQL") or "SQL"
+        effective_request = (
+            f"{natural_language_request} (Limit results to at most {int(limit)} rows)"
+            if limit is not None
+            else natural_language_request
+        )
 
-        # If confirm_run is requested, synthesize SQL first and ask for review
+        # If confirm_run is requested, synthesize SQL once, review, and execute exact confirmed SQL
         if confirm_run and not dry_run:
             with status("Synthesizing SQL query...") as s:
-                def _prog_dry(idx, name, detail=None):
-                    detail_str = f" [dim italic]({detail})[/dim italic]" if detail else ""
-                    msg = f"[{Colors.PRIMARY}]{name}[/{Colors.PRIMARY}]{detail_str}"
-                    if hasattr(s, "update"):
-                        s.update(msg)
                 engine_result = engine.query(
-                    natural_language_request,
+                    effective_request,
                     connection=connection,
                     dry_run=True,
-                    on_progress=_prog_dry,
+                    full_schema=full_schema,
+                    on_progress=_make_progress_callback(s),
                 )
             sql_query, parameters = engine_result.sql, engine_result.parameters
             print_sql_card(sql_query, dialect=dialect_name, parameters=parameters, title="SQL")
@@ -322,36 +356,37 @@ def process_nl_query(
                 warning("Execution cancelled by user.")
                 raise typer.Exit(code=0)
 
-            with status("Executing query against database...") as s:
-                def _prog_exec(idx, name, detail=None):
-                    detail_str = f" [dim italic]({detail})[/dim italic]" if detail else ""
-                    msg = f"[{Colors.PRIMARY}]{name}[/{Colors.PRIMARY}]{detail_str}"
-                    if hasattr(s, "update"):
-                        s.update(msg)
-                engine_result = engine.query(
-                    natural_language_request,
-                    connection=connection,
-                    dry_run=False,
-                    on_progress=_prog_exec,
+            target_url = _resolve_target_execution_url(engine, connection, db_url_val)
+            with status("Executing query against database..."):
+                exec_t0 = time.time()
+                engine_result.rows = execute_sql_query(
+                    db_url=target_url,
+                    query=sql_query,
+                    parameters=parameters or {},
                 )
+                engine_result.exec_latency_ms = int((time.time() - exec_t0) * 1000)
+                engine_result.dry_run = False
         else:
-            db_display = connection or (db_url_val.split("@")[-1] if db_url_val and "@" in db_url_val else "database")
+            effective_db = getattr(engine, "_db_url", None) or db_url_val
+            db_display = (
+                connection
+                or (effective_db.split("@")[-1] if effective_db and "@" in effective_db else "database")
+            )
             status_msg = "Synthesizing SQL (dry-run)..." if dry_run else f"Processing query on {db_display}..."
             with status(status_msg) as s:
-                def _prog(idx, name, detail=None):
-                    detail_str = f" [dim italic]({detail})[/dim italic]" if detail else ""
-                    msg = f"[{Colors.PRIMARY}]{name}[/{Colors.PRIMARY}]{detail_str}"
-                    if hasattr(s, "update"):
-                        s.update(msg)
                 engine_result = engine.query(
-                    natural_language_request,
+                    effective_request,
                     connection=connection,
                     dry_run=dry_run,
-                    on_progress=_prog,
+                    full_schema=full_schema,
+                    on_progress=_make_progress_callback(s),
                 )
 
             sql_query, parameters = engine_result.sql, engine_result.parameters
             print_sql_card(sql_query, dialect=dialect_name, parameters=parameters, title="SQL")
+
+        if limit is not None and not dry_run and engine_result.rows:
+            engine_result.rows = engine_result.rows[: int(limit)]
 
         if dry_run:
             success("SQL generated. Dry-run complete — query was NOT executed.")

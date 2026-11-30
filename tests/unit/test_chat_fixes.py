@@ -127,3 +127,40 @@ def test_chat_cli_export_parquet_and_jsonl(tmp_path):
         assert os.path.exists(pq_file)
         assert os.path.exists(jsonl_file)
         assert os.path.exists(csv_file)
+
+
+@pytest.mark.parametrize("exit_cmd", ["/exit", "/quit", "/q", "exit"])
+def test_chat_cli_exit_commands_terminate_cleanly(exit_cmd):
+    """Verify slash and plain exit commands terminate the REPL without 'Unknown command'."""
+    with patch("teshq.cli.chat.clear_terminal_screen"), patch("teshq.cli.chat.clear_command_history"):
+        result = runner.invoke(app, ["--local"], input=f"{exit_cmd}\n")
+    assert result.exit_code == 0
+    assert "Unknown command" not in result.stdout
+    assert "0 queries" in result.stdout
+
+
+def test_repl_session_non_tty_fallback_and_tty_creation():
+    """Verify prompt_toolkit session is skipped in non-TTY pipes and built cleanly in TTYs."""
+    from teshq.cli.chat import _build_repl_toolbar, _create_repl_session
+
+    with patch("sys.stdin.isatty", return_value=False), patch("sys.stdout.isatty", return_value=False):
+        session, fmt_cls, hist_cls = _create_repl_session()
+        assert session is None
+        assert fmt_cls is None
+        assert hist_cls is None
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch("sys.stdout.isatty", return_value=True),
+        patch("prompt_toolkit.shortcuts.prompt.PromptSession.__init__", return_value=None),
+    ):
+        session, fmt_cls, hist_cls = _create_repl_session()
+        assert session is not None
+        assert fmt_cls is not None
+        assert hist_cls is not None
+        toolbar = _build_repl_toolbar(fmt_cls, "Connected", "MySQL", "TESTER", "Azure OpenAI", 2)
+        rendered = "".join(text for _, text in toolbar)
+        assert "MySQL TESTER" in rendered
+        assert "Azure OpenAI" in rendered
+        assert "2 queries" in rendered
+        assert "/exit" in rendered

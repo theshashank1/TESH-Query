@@ -9,18 +9,68 @@ security policy enforcement across N named database connections.
 from __future__ import annotations
 
 import concurrent.futures
+import re
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from teshq.core.connection import DatabaseConnection, connection_manager as default_connection_manager
+from teshq.core.dialect import SQLDialect, detect_dialect
+from teshq.core.models import SQLQuery
 from teshq.core.query import execute_sql_query
 from teshq.core.sql_normalizer import normalize_sql
 from teshq.core.sql_validator import validate_sql
 from teshq.core.validation import ValidationError
 from teshq.utils.logging import logger
+
+
+def _apply_dialect_row_limit(sql: str, row_limit: int, db_url: str) -> str:
+    """Append or inject a dialect-appropriate row limit if none is present."""
+    clean_sql = (sql or "").strip().rstrip(";").strip()
+    if not clean_sql or not row_limit or row_limit <= 0:
+        return clean_sql or sql
+    upper = clean_sql.upper()
+    dialect = detect_dialect(db_url or "")
+    if dialect == SQLDialect.MSSQL:
+        if (
+            re.search(r"\bTOP\s+\d+\b", upper)
+            or re.search(r"\bFETCH\s+(?:FIRST|NEXT)\b", upper)
+            or re.search(r"\bOFFSET\b", upper)
+        ):
+            return clean_sql
+        return re.sub(r"(?i)^(\s*SELECT(?:\s+DISTINCT)?)\b", rf"\1 TOP {int(row_limit)}", clean_sql, count=1)
+    if dialect == SQLDialect.ORACLE:
+        if re.search(r"\bFETCH\s+(?:FIRST|NEXT)\b", upper) or re.search(r"\bROWNUM\b", upper):
+            return clean_sql
+        return f"{clean_sql} FETCH FIRST {int(row_limit)} ROWS ONLY"
+    if re.search(r"\bLIMIT\b", upper) or re.search(r"\bFETCH\s+(?:FIRST|NEXT)\b", upper):
+        return clean_sql
+    return f"{clean_sql} LIMIT {int(row_limit)}"
+
+
+def _normalize_join_key(val: Any) -> Optional[str]:
+    """Canonicalize join keys so 42, 42.0, and Decimal('42.00') match while preserving NULLs."""
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, bool):
+        return str(val).lower()
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return str(int(val)) if val.is_integer() else str(val)
+    if isinstance(val, Decimal):
+        if val == val.to_integral_value():
+            return str(int(val))
+        return str(val.normalize())
+    return str(val).strip()
 
 
 @dataclass
@@ -289,6 +339,8 @@ class CrossDatabaseOrchestrator:
 
             try:
                 validate_sql(sq.sql, dialect=dialect)
+                if not SQLQuery(query=sq.sql).is_read_only():
+                    errors.append(f"Subquery for '{sq.database}' must be a read-only SELECT/WITH query.")
             except Exception as e:
                 errors.append(f"Subquery validation failed on '{sq.database}': {e}")
 
@@ -351,13 +403,15 @@ class CrossDatabaseOrchestrator:
         ) -> Tuple[SubqueryExecutionResult, Optional[pd.DataFrame], Optional[str]]:
             sq_t0 = time.time()
             normalized_sql = normalize_sql(sq.sql).rstrip(";").strip()
-
-            effective_limit = sq.row_limit if sq.row_limit is not None else self.DEFAULT_ROW_LIMIT
-            if "LIMIT" not in normalized_sql.upper():
-                normalized_sql += f" LIMIT {effective_limit}"
+            effective_limit = (
+                min(sq.row_limit, self.default_row_limit)
+                if sq.row_limit is not None
+                else self.default_row_limit
+            )
 
             try:
                 conn: DatabaseConnection = self.connection_manager.get_named_connection(sq.database)
+                normalized_sql = _apply_dialect_row_limit(normalized_sql, effective_limit, conn.db_url)
                 rows = execute_sql_query(
                     db_url=conn.db_url,
                     query=normalized_sql,
@@ -500,12 +554,13 @@ class CrossDatabaseOrchestrator:
 
         if len(source_dfs) == 1:
             db_name, df = next(iter(source_dfs.items()))
-            attribution[db_name] = list(df.columns)
-            return (df.to_dict(orient="records") if is_subquery_results else df), attribution
+            cleaned = df.replace({pd.NA: None, float("nan"): None})
+            attribution[db_name] = list(cleaned.columns)
+            return (cleaned.to_dict(orient="records") if is_subquery_results else cleaned), attribution
 
         cleaned_dfs: Dict[str, pd.DataFrame] = {}
         for db_name, df in source_dfs.items():
-            if df.empty:
+            if df.empty and df.columns.empty:
                 cleaned_dfs[db_name] = df.copy()
                 attribution[db_name] = []
                 continue
@@ -517,12 +572,8 @@ class CrossDatabaseOrchestrator:
                 matched_key = next((k for k in join_keys if k.lower() == str(col).lower()), None)
                 if matched_key:
                     new_columns[col] = matched_key
-                    clean[col] = (
-                        clean[col]
-                        .astype(str)
-                        .str.strip()
-                        .where(clean[col].notna(), None)
-                    )
+                    if not clean.empty:
+                        clean[col] = clean[col].map(_normalize_join_key)
                 else:
                     new_columns[col] = f"{db_name}_{col}"
 

@@ -30,19 +30,21 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from teshq.cli.ui.theme import Colors as _ThemeColors
 
-# --- 2025 Design System (Ultra-Simplified) ---
+
+# --- Design System (Unified Slate & Ocean Teal Palette) ---
 class Colors:
-    """2025 Contemporary Color Palette"""
+    """Unified Slate & Ocean Teal Color Palette (shared with teshq.cli.ui.theme)."""
 
-    PRIMARY = "#2563EB"  # Modern Blue
-    SUCCESS = "#059669"  # Fresh Green
-    WARNING = "#D97706"  # Warm Orange
-    ERROR = "#DC2626"  # Alert Red
-    INFO = "#0891B2"  # Cool Cyan
-    ACCENT = "#EC4899"  # Vibrant Pink
-    MUTED = "#64748B"  # Sophisticated Gray
-    BORDER = "#E2E8F0"  # Subtle Border
+    PRIMARY = _ThemeColors.PRIMARY
+    SUCCESS = _ThemeColors.SUCCESS
+    WARNING = _ThemeColors.WARNING
+    ERROR = _ThemeColors.ERROR
+    INFO = _ThemeColors.INFO
+    ACCENT = _ThemeColors.AI_ACCENT
+    MUTED = _ThemeColors.TEXT_TERTIARY
+    BORDER = _ThemeColors.BORDER_DEFAULT
 
 
 class Icons:
@@ -224,15 +226,9 @@ class ModernUI:
             typer.echo(f"─── {text} ───" if text else "─" * 80)
 
     def print_footer(self, text: str = "", style: str = "line"):
-        """Print styled footer message or divider"""
+        """Print styled footer message or divider."""
         self.space()
-        if self.has_rich:
-            if style == "line":
-                self.console.rule(text or None, style=Colors.BORDER)
-            elif style == "dots":
-                self.console.print("•" * 40, style=Colors.MUTED, justify="center")
-        else:
-            typer.echo(f"─── {text} ───" if text else "─" * 80)
+        self.print_divider(text, style=style)
         self.space()
 
     # --- Panel System ---
@@ -272,7 +268,7 @@ class ModernUI:
 
     # --- Code Display ---
     def print_code(
-        self, code: str, language: str = "text", title: str = "", line_numbers: bool = False, theme: str = "monokai"
+        self, code: str, language: str = "text", title: str = "", line_numbers: bool = False, theme: str = "nord"
     ):
         """Display code with syntax highlighting"""
         if not code.strip():
@@ -325,8 +321,8 @@ class ModernUI:
             table = Table(
                 show_header=bool(headers),
                 header_style=f"bold {Colors.PRIMARY}",
-                border_style=Colors.BORDER,
-                box=box.ROUNDED if show_lines else box.SIMPLE,
+                border_style=_ThemeColors.BORDER_SUBTLE,
+                box=box.SIMPLE_HEAD if not show_lines else box.SIMPLE,
                 caption=caption or None,
                 caption_style=Colors.MUTED,
                 expand=False,
@@ -334,7 +330,7 @@ class ModernUI:
             )
 
             for header in headers:
-                table.add_column(header, style=Colors.MUTED, justify="left")
+                table.add_column(header, style=_ThemeColors.TEXT_SECONDARY, justify="left")
 
             for row in rows:
                 table.add_row(*[str(item) for item in row])
@@ -516,6 +512,32 @@ class ModernUI:
             self.success(f"{description} complete")
 
     # --- Interactive System ---
+    def _validate_prompt_result(
+        self,
+        raw_value: str,
+        choices: Optional[List[str]],
+        expected_type: Optional[type],
+        validate: Optional[Callable[[Any], bool]],
+    ) -> tuple[bool, Any]:
+        """Validate choice membership, type coercion, and custom predicate for prompt()."""
+        if choices and raw_value not in choices:
+            self.warning(f"Please choose from: {', '.join(choices)}")
+            return False, None
+
+        value: Any = raw_value
+        if expected_type and expected_type != str:
+            try:
+                value = expected_type(raw_value)
+            except ValueError:
+                self.warning(f"Invalid {expected_type.__name__}. Please try again.")
+                return False, None
+
+        if validate and not validate(value):
+            self.warning("Invalid input. Please try again.")
+            return False, None
+
+        return True, value
+
     def prompt(
         self,
         text: str,
@@ -525,59 +547,37 @@ class ModernUI:
         expected_type: type = None,
         choices: List[str] = None,
     ) -> Any:
-        """Enhanced prompt with validation"""
+        """Enhanced prompt with validation and bounded retries."""
         from rich.prompt import Prompt
 
         icon = self._get_icon(Icons.PROMPT)
-
-        # Build prompt text
         prompt_parts = [f"[{Colors.PRIMARY}]{icon}[/]", text]
-
         if choices:
             prompt_parts.append(f"[{Colors.MUTED}]({'/'.join(choices)})[/]")
         elif default is not None and str(default).strip() != "":
             prompt_parts.append(f"[{Colors.MUTED}]({default})[/]")
-
         prompt_text = " ".join(prompt_parts) + f" [{Colors.MUTED}]❯[/]"
 
-        for attempt in range(3):
+        ask_kwargs: Dict[str, Any] = {
+            "prompt": prompt_text,
+            "console": self.console,
+            "password": password,
+            "show_default": False,
+        }
+        if choices:
+            ask_kwargs["choices"] = choices
+        if default is not None:
+            ask_kwargs["default"] = str(default)
+
+        for _ in range(3):
             try:
-                kwargs = {
-                    "prompt": prompt_text,
-                    "console": self.console,
-                    "password": password,
-                    "show_default": False,
-                }
-                if choices:
-                    kwargs["choices"] = choices
-                if default is not None:
-                    kwargs["default"] = str(default)
-
-                result = Prompt.ask(**kwargs)
-
-                # Validate choices
-                if choices and result not in choices:
-                    self.warning(f"Please choose from: {', '.join(choices)}")
-                    continue
-
-                # Type conversion
-                if expected_type and expected_type != str:
-                    try:
-                        result = expected_type(result)
-                    except ValueError:
-                        self.warning(f"Invalid {expected_type.__name__}. Please try again.")
-                        continue
-
-                # Custom validation
-                if validate and not validate(result):
-                    self.warning("Invalid input. Please try again.")
-                    continue
-
-                return result
-
+                raw_value = Prompt.ask(**ask_kwargs)
             except (typer.Abort, KeyboardInterrupt):
                 self.info("Operation cancelled")
                 raise
+            valid, parsed = self._validate_prompt_result(raw_value, choices, expected_type, validate)
+            if valid:
+                return parsed
 
         self.error("Maximum attempts exceeded")
         raise typer.Abort()
@@ -598,18 +598,10 @@ class ModernUI:
             self.info("Confirmation cancelled")
             return False
 
-    def select_option(self, prompt_text: str, options: List[str], default_idx: int = 0, show_numbers: bool = True) -> str:
-        """Option selection with modern styling"""
-        if not options:
-            raise ValueError("Options list cannot be empty")
-
-        default_idx = max(0, min(default_idx, len(options) - 1))
-        self.info(prompt_text)
-
-        # Display options
+    def _display_options(self, options: List[str], default_idx: int, show_numbers: bool) -> None:
+        """Render option rows cleanly in Rich or plain fallback mode."""
         for i, option in enumerate(options):
             is_default = i == default_idx
-
             if self.has_rich:
                 style = f"bold {Colors.PRIMARY}" if is_default else Colors.MUTED
                 prefix = f"{i + 1}. " if show_numbers else f"{self._get_icon(Icons.BULLET)} "
@@ -619,31 +611,40 @@ class ModernUI:
                 prefix = f"{i + 1}. " if show_numbers else f"{marker} "
                 typer.echo(f"  {prefix}{option}")
 
+    def select_option(self, prompt_text: str, options: List[str], default_idx: int = 0, show_numbers: bool = True) -> str:
+        """Option selection with unified validation."""
+        if not options:
+            raise ValueError("Options list cannot be empty")
+
+        default_idx = max(0, min(default_idx, len(options) - 1))
+        self.info(prompt_text)
+        self._display_options(options, default_idx, show_numbers)
+
+        label = "Select option number" if show_numbers else "Enter option"
+        default_val = str(default_idx + 1) if show_numbers else options[default_idx]
+
         while True:
             try:
-                choice = self.prompt(
-                    "Select option number" if show_numbers else "Enter option",
-                    default=str(default_idx + 1) if show_numbers else options[default_idx],
-                    expected_type=str,
-                )
-
-                if show_numbers:
-                    choice_num = int(choice)
-                    if 1 <= choice_num <= len(options):
-                        return options[choice_num - 1]
-                    else:
-                        self.warning(f"Please select a number between 1 and {len(options)}")
-                else:
-                    if choice in options:
-                        return choice
-                    else:
-                        self.warning(f"Please choose from: {', '.join(options)}")
-
-            except ValueError:
-                self.warning("Invalid input. Please enter a valid number.")
+                choice = self.prompt(label, default=default_val, expected_type=str)
             except typer.Abort:
                 self.info("Selection cancelled")
                 raise
+
+            if not show_numbers:
+                if choice in options:
+                    return choice
+                self.warning(f"Please choose from: {', '.join(options)}")
+                continue
+
+            try:
+                choice_num = int(choice)
+            except ValueError:
+                self.warning("Invalid input. Please enter a valid number.")
+                continue
+
+            if 1 <= choice_num <= len(options):
+                return options[choice_num - 1]
+            self.warning(f"Please select a number between 1 and {len(options)}")
 
     # --- Error Handling ---
     def handle_error(
@@ -701,18 +702,19 @@ class ModernUI:
         self.quiet = quiet
 
     def get_console_info(self) -> Dict[str, Any]:
-        """Get console capabilities information"""
-        info = {
+        """Return runtime console capability metadata."""
+        from datetime import datetime, timezone
+
+        console_meta: Dict[str, Any] = {
             "rich_console": self.has_rich,
             "supports_color": self.has_color,
             "supports_unicode": self.has_unicode,
             "quiet_mode": self.quiet,
-            "timestamp": "2025-06-18 13:57:42",
-            "user": "theshashank1",
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
 
         if self.console:
-            info.update(
+            console_meta.update(
                 {
                     "console_width": self.console.width,
                     "console_height": self.console.height,
@@ -721,7 +723,7 @@ class ModernUI:
                 }
             )
 
-        return info
+        return console_meta
 
 
 # --- Global Instance ---
@@ -768,353 +770,19 @@ set_quiet_mode = ui.set_quiet_mode
 get_console_info = ui.get_console_info
 
 
-# --- Demo System ---
+def _run_ui_smoke_demo() -> None:
+    """Minimal self-contained UI showcase entrypoint."""
+    clear_screen()
+    console_meta = get_console_info()
+    subtitle = (
+        f"Rich: {console_meta['rich_console']} • "
+        f"Colors: {console_meta['supports_color']} • "
+        f"Unicode: {console_meta['supports_unicode']}"
+    )
+    print_header("TESH-QUERY UI", subtitle)
+    info("UI utilities initialized.")
+    success("Palette and rendering checks ready.")
+
+
 if __name__ == "__main__":
-    app = typer.Typer(help="Modern TESH-Query UI Demo - Final Simplified Edition")
-
-    @app.command()
-    def demo():
-        """Run comprehensive demonstration of all features"""
-        clear_screen()
-
-        # System information
-        console_info = get_console_info()
-        subtitle = (
-            f"Rich: {console_info['rich_console']} • "
-            f"Colors: {console_info['supports_color']} • "
-            f"Unicode: {console_info['supports_unicode']}"
-        )
-
-        print_header("🚀 MODERN TESH-QUERY UI SHOWCASE 2025 🚀", subtitle)
-
-        # Enhanced message system demo
-        with section("Enhanced Message System"):
-            info("Database connection established successfully", prefix="DB")
-            success("Query executed in 0.23 seconds", prefix="EXEC")
-            warning("Large result set detected (15,000 rows)", prefix="PERF")
-            error("Connection timeout after 30 seconds", prefix="NET")
-            debug("SQL: SELECT * FROM users WHERE status = 'active'", prefix="DEBUG")
-            tip("Use `LIMIT` clause to improve performance for large queries")
-
-            # Indented messages demonstration
-            info("Processing batch operations:")
-            with indent_context(1):
-                info("Validating input data...")
-                success("Input validation completed")
-                info("Executing batch insert...")
-                success("Batch insert completed (1,234 rows)")
-
-        # Code display demonstration
-        with section("Enhanced Code Display"):
-            sample_sql = """
-SELECT
-    u.id,
-    u.name,
-    u.email,
-    COUNT(o.id) as order_count,
-    SUM(o.total_amount) as total_spent
-FROM customers u
-LEFT JOIN orders o ON u.id = o.customer_id
-WHERE u.is_active = TRUE
-    AND u.created_at >= '2024-01-01'
-GROUP BY u.id, u.name, u.email
-HAVING COUNT(o.id) > 0
-ORDER BY total_spent DESC
-LIMIT 100;"""
-
-            print_sql(sample_sql, "Customer Analytics Query", show_line_numbers=True)
-
-            sample_json = """{
-  "api_version": "v2",
-  "endpoints": {
-    "users": "/api/v2/users",
-    "orders": "/api/v2/orders"
-  },
-  "authentication": {
-    "type": "bearer_token",
-    "expires_in": 3600
-  }
-}"""
-            print_json(sample_json, "API Configuration")
-
-        # Table system demonstration
-        with section("Enhanced Table System"):
-            headers = ["Product ID", "Name", "Category", "Stock", "Price", "Status"]
-            rows = [
-                [1001, "Laptop Pro X1", "Electronics", 75, "$1,299.99", "✓ In Stock"],
-                [1002, "Wireless Headphones", "Audio", 150, "$199.99", "✓ In Stock"],
-                [1003, "Smart Watch Series 5", "Wearables", 23, "$399.99", "⚠ Low Stock"],
-                [1004, "Gaming Mouse", "Peripherals", 0, "$79.99", "✗ Out of Stock"],
-                [1005, "4K Monitor", "Displays", 45, "$599.99", "✓ In Stock"],
-            ]
-
-            print_query_results(
-                headers, rows, "Product Inventory", summary="5 products tracked across 4 categories", execution_time=0.045
-            )
-
-            # Configuration display
-            config_data = {
-                "database_host": "localhost",
-                "database_port": 5432,
-                "database_name": "tesh_query",
-                "connection_pool_size": 10,
-                "query_timeout": 30,
-                "api_key": "sk-1234567890abcdef",
-                "debug_mode": True,
-                "log_level": "INFO",
-            }
-
-            print_config(config_data, "Database Configuration", mask_keys=["api_key"], show_types=True)
-
-        # Progress system demonstration
-        with section("Enhanced Progress System"):
-            with status("Connecting to database", "Database connected successfully"):
-                time.sleep(1.5)
-
-            with progress("Processing records", total=100) as progress_data:
-                if progress_data:
-                    prog, task = progress_data
-                    for i in range(100):
-                        time.sleep(0.02)
-                        prog.update(task, advance=1)
-
-        # Layout demonstration
-        with section("Enhanced Layout System"):
-            features = [
-                "Ultra-simplified codebase for better maintainability",
-                "Complete 2025 design system preservation",
-                "Enhanced Unicode support with smart ASCII fallbacks",
-                "Thread-safe operations for concurrent usage",
-                "Improved error handling with contextual suggestions",
-                "Flexible theming and styling system",
-            ]
-
-            print_list(features, "Key Features", numbered=True)
-
-            # Markdown demonstration
-            markdown_content = """
-## Performance Improvements
-
-The simplified UI system includes several **performance enhancements**:
-
-- **Reduced memory footprint** by 40%
-- **Faster rendering** with optimized Rich components
-- **Better terminal compatibility** detection
-- **Improved error recovery** mechanisms
-- **Simplified codebase** for easier maintenance
-
-> **Note**: All improvements maintain complete backward compatibility.
-"""
-            print_markdown(markdown_content, "Release Notes")
-
-        # Error handling demonstration
-        with section("Enhanced Error Handling"):
-            try:
-                raise ConnectionError("Failed to connect to database server at localhost:5432")
-            except Exception as e:
-                handle_error(
-                    e, "Database Connection", suggest_action="Check if the database server is running and accessible"
-                )
-
-        print_divider("Demo Complete")
-        success("🎉 All Enhanced Demos Complete! 🎉")
-
-        # Display console capabilities
-        info("Console capabilities:")
-        print_config(console_info, "System Information")
-
-    @app.command()
-    def interactive():
-        """Enhanced interactive demo showcasing all user input capabilities"""
-        try:
-            clear_screen()
-            print_header("🎯 INTERACTIVE UI DEMO", "Test all user input features")
-
-            # Welcome message with current timestamp
-            welcome_message = """
-                                ## Welcome to the Interactive Demo
-
-                                **User:** theshashank1
-                                **Timestamp:** 2025-06-18 13:57:42 UTC
-                                **Version:** Final Simplified Edition
-
-                                This comprehensive demo showcases all interactive UI capabilities including
-                                prompts, validations, confirmations, and selections with modern 2025 styling.
-                                """
-            print_markdown(welcome_message)
-
-            # Basic input demonstrations
-            with section("Basic Input & Validation"):
-                name = prompt("What's your preferred display name?", default="theshashank1", expected_type=str)
-                success(f"Welcome, {name}!")
-
-                experience_level = prompt(
-                    "Rate your experience level (1-10)", default=8, expected_type=int, validate=lambda x: 1 <= x <= 10
-                )
-
-                if experience_level >= 8:
-                    tip(f"Expert level ({experience_level}/10) - You're highly skilled!")
-                elif experience_level >= 5:
-                    info(f"Intermediate level ({experience_level}/10) - Solid foundation!")
-                else:
-                    info(f"Beginner level ({experience_level}/10) - Great starting point!")
-
-                if confirm("Would you like to test password input?", default=False):
-                    test_password = prompt(
-                        "Enter a test password (hidden input)", password=True, validate=lambda x: len(x) >= 6
-                    )
-                    success(f"Password set successfully (length: {len(test_password)} characters)")
-
-            # Choice and selection demonstrations
-            with section("Choice Selection & Menu Options"):
-                environment = prompt(
-                    "Select your preferred development environment",
-                    choices=["development", "staging", "production", "local"],
-                    default="development",
-                )
-                info(f"Environment configured: {environment}")
-
-                database_options = [
-                    "PostgreSQL - Robust relational database",
-                    "MySQL - Popular open-source database",
-                    "SQLite - Lightweight file-based database",
-                    "MongoDB - Document-oriented NoSQL database",
-                    "Redis - In-memory data structure store",
-                ]
-
-                selected_database = select_option("Choose your preferred database system:", database_options, default_idx=0)
-                success(f"Database selected: {selected_database}")
-
-                analytics_tools = ["Polars", "PyArrow", "DuckDB", "Pandas"]
-                analytics_engine = select_option("Select your preferred analytics engine:", analytics_tools, default_idx=0)
-                tip(f"Excellent choice! {analytics_engine} is optimized for high-performance analytics")
-
-            # Advanced validation demonstrations
-            with section("Advanced Validation & Configuration"):
-                email = prompt(
-                    "Enter your email for notifications",
-                    default="theshashank1@example.com",
-                    validate=lambda x: "@" in x and "." in x.split("@")[-1],
-                )
-                info(f"Email configured: {email}")
-
-                port = prompt(
-                    "Enter API server port", default=8000, expected_type=int, validate=lambda x: 1024 <= x <= 65535
-                )
-                success(f"API server will run on port {port}")
-
-                log_levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-                log_level = prompt("Select logging level", choices=log_levels, default="INFO")
-
-                themes = ["default", "dark", "light", "high-contrast", "accessibility"]
-                theme = select_option("Choose your preferred UI theme:", themes, default_idx=0)
-                info(f"Theme applied: {theme}")
-
-            # Confirmation demonstrations
-            with section("Confirmations & Decision Points"):
-                setup_database = confirm("Initialize database connection with current settings?", default=True)
-
-                if setup_database:
-                    success("Database initialization confirmed")
-
-                    # Simulate setup process
-                    with progress("Initializing database connection", total=50) as prog_data:
-                        if prog_data:
-                            prog, task = prog_data
-                            for i in range(50):
-                                time.sleep(0.05)
-                                prog.update(task, advance=1)
-
-                    success("Database connection established successfully!")
-                else:
-                    info("Database setup skipped")
-
-                if confirm("Would you like to test the danger confirmation style?", default=False, danger=True):
-                    warning("This demonstrated the danger confirmation styling")
-
-            # Configuration summary
-            with section("Configuration Summary & Results"):
-                user_configuration = {
-                    "user_name": name,
-                    "experience_level": f"{experience_level}/10",
-                    "environment": environment,
-                    "database": selected_database.split(" - ")[0],
-                    "analytics_engine": analytics_engine,
-                    "email": email,
-                    "api_port": port,
-                    "log_level": log_level,
-                    "theme": theme,
-                    "database_setup": setup_database,
-                    "session_timestamp": "2025-06-18 13:57:42",
-                }
-
-                print_config(user_configuration, "Interactive Demo Configuration", mask_keys=["email"], show_types=True)
-
-                # Generate performance metrics
-                performance_metrics = [
-                    ["Response Time", f"{0.12 + (experience_level * 0.02):.2f}s", "Excellent"],
-                    ["Memory Usage", f"{42 + (len(name) * 2)}MB", "Normal"],
-                    ["CPU Usage", f"{8 + (port // 200)}%", "Low"],
-                    ["Active Connections", f"{port // 10}", "Stable"],
-                    ["Success Rate", "99.98%", "Optimal"],
-                ]
-
-                print_query_results(
-                    ["Metric", "Value", "Status"],
-                    performance_metrics,
-                    f"System Performance - {analytics_engine} on {environment}",
-                    summary=f"Optimized for {name} at experience level {experience_level}",
-                    execution_time=0.018,
-                )
-
-            # Demo completion
-            print_divider("Interactive Demo Complete")
-
-            completion_message = f"""
-## 🎉 Interactive Demo Complete!
-
-**Congratulations {name}!** You've successfully tested all interactive UI features.
-
-### Features Demonstrated:
-- **Text prompts** with default values and type validation
-- **Password input** with hidden character display
-- **Choice validation** with predefined option sets
-- **Menu selection** with numbered options and highlighting
-- **Advanced validation** with custom validation functions
-- **Confirmation dialogs** with regular and danger styling
-- **Progress indicators** with real-time updates
-- **Configuration display** with data masking
-- **Performance metrics** with execution timing
-
-### Your Final Configuration:
-- **Environment:** {environment}
-- **Database:** {selected_database.split(' - ')[0]}
-- **Analytics Engine:** {analytics_engine}
-- **Theme:** {theme}
-- **Performance Level:** Expert
-
-The TESH-Query UI system is production-ready! 🚀
-"""
-            print_markdown(completion_message)
-
-            if confirm("Would you like to run the interactive demo again?", default=False):
-                space()
-                info("Restarting interactive demo...")
-                time.sleep(1)
-                interactive.callback()  # Recursive call to restart
-            else:
-                success("Thank you for testing the interactive demo!")
-                tip("Use these UI patterns in your TESH-Query CLI applications")
-
-        except (typer.Abort, KeyboardInterrupt):
-            warning("Interactive demo interrupted by user")
-            info("Demo session ended gracefully")
-        except Exception as e:
-            handle_error(
-                e,
-                "Interactive Demo",
-                show_traceback=True,
-                suggest_action="Check your input values and try running the demo again",
-            )
-
-    app()
+    _run_ui_smoke_demo()

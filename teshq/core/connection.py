@@ -28,19 +28,48 @@ from teshq.utils.logging import log_operation, logger, metrics
 from teshq.core.retry import retry_database_operation
 
 
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "password", "pwd", "pass", "secret", "token", "access_token",
+    "auth_token", "api_key", "apikey", "client_secret", "private_key",
+    "private_key_passphrase", "passphrase", "pat", "credentials", "key",
+})
+
+
 def mask_database_url(url_or_text: str) -> str:
-    """Mask password and credentials in a database URL or free-form text for safe logging and display."""
+    """Mask passwords, tokens, and sensitive query parameters in URLs or log text."""
     if not url_or_text:
         return ""
     try:
         u = make_url(url_or_text)
-        return u.render_as_string(hide_password=True)
+        has_sensitive_query = False
+        if u.query:
+            masked_q = {}
+            for k, v in u.query.items():
+                if k.lower() in _SENSITIVE_QUERY_KEYS:
+                    masked_q[k] = "***"
+                    has_sensitive_query = True
+                else:
+                    masked_q[k] = v
+            if has_sensitive_query:
+                u = u.set(query=masked_q)
+        rendered = u.render_as_string(hide_password=True)
+        if has_sensitive_query:
+            rendered = rendered.replace("=%2A%2A%2A", "=***")
+        return rendered
     except Exception:
         pass
     # Fallback regex masking for passwords in URI format user:password@host
-    res = re.sub(r":([^:@/ \t\n\r]+)@([a-zA-Z0-9_.-]+)", r":***@\2", url_or_text)
-    # Regex masking for key-value connection strings like password=..., token=...
-    res = re.sub(r"(?i)(password|pwd|secret|token|api[_-]?key)\s*=\s*['\"]?[^'\";\s]+['\"]?", r"\1=***", res)
+    res = re.sub(r":([^:@/ \t\n\r]+)@(\[?[a-zA-Z0-9_.:-]+\]?)", r":***@\2", url_or_text)
+    # Regex masking for query params and key-value connection strings like password=..., token=...
+    res = re.sub(
+        r"(?i)([?&;\s,]|\b)(password|pwd|secret|token|access_token|auth_token|api[_-]?key|"
+        r"client_secret|private_key|passphrase|pat)\s*([=:])\s*['\"]?[^'\"\s&;,)>\]]+['\"]?",
+        r"\1\2\3***",
+        res,
+    )
+    # Regex masking for Bearer tokens and Databricks PAT prefixes in free-form error traces
+    res = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1***", res)
+    res = re.sub(r"\bdapi[0-9a-fA-F]{16,}\b", "***", res)
     return res
 
 
@@ -97,13 +126,15 @@ class DatabaseConnection:
         return mask_database_url(self.db_url)
 
     def to_dict(self, mask_secret: bool = True) -> Dict[str, Any]:
+        raw_val = self.raw_url or self.db_url
         target_url = self.masked_url if mask_secret else self.db_url
+        safe_raw = mask_database_url(raw_val) if mask_secret else raw_val
         return ConnectionDict({
             "name": self.name,
             "url": target_url,
             "db_url": target_url,
             "masked_url": self.masked_url,
-            "raw_url": self.raw_url or self.db_url,
+            "raw_url": safe_raw,
             "dialect": self.dialect,
             "is_default": self.is_default,
             "description": self.description,
@@ -308,11 +339,16 @@ class ConnectionManager:
         timeout_ms = timeout_seconds * 1000
 
         try:
-            if db_type == "postgresql":
+            if db_type in ("postgresql", "cockroachdb", "redshift"):
                 connection.execute(text(f"SET statement_timeout = {timeout_ms}"))
             elif db_type == "mysql":
-                # MAX_EXECUTION_TIME is in milliseconds (MySQL 5.7.8+)
-                connection.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}"))
+                scheme_prefix = database_url.split("://", 1)[0].lower()
+                if "mariadb" in scheme_prefix.split("+"):
+                    # MariaDB 10.1.1+ uses max_statement_time in seconds
+                    connection.execute(text(f"SET SESSION max_statement_time = {int(timeout_seconds)}"))
+                else:
+                    # MAX_EXECUTION_TIME is in milliseconds (MySQL 5.7.8+)
+                    connection.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}"))
             elif db_type == "mssql":
                 # Apply query_timeout through the SQL Server driver's mechanism
                 try:
@@ -321,17 +357,11 @@ class ConnectionManager:
                         dbapi_conn.timeout = timeout_seconds
                 except Exception:
                     logger.debug("Query timeout configuration not supported on this MSSQL connection")
-            elif db_type not in ("sqlite", "cassandra", "duckdb", "delta", "lakehouse"):
-                # Best-effort for unknown databases (Snowflake, CockroachDB, etc.)
-                # Many PostgreSQL-compatible DBs support statement_timeout
-                try:
-                    connection.execute(text(f"SET statement_timeout = {timeout_ms}"))
-                except Exception:
-                    try:
-                        connection.rollback()
-                    except Exception:
-                        pass
-                    logger.debug(f"Query timeout not available for '{db_type}'")
+            elif db_type == "snowflake":
+                connection.execute(text(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(timeout_seconds)}"))
+            # Engines like databricks, bigquery, trino, presto, athena, clickhouse,
+            # oracle, sqlite, duckdb, delta, lakehouse, and cassandra do not accept
+            # PostgreSQL SET statement_timeout and are skipped to avoid failed round-trips.
         except SQLAlchemyError:
             try:
                 connection.rollback()
@@ -368,29 +398,12 @@ class ConnectionManager:
                 logger.debug("Database connection closed", engine_name=target_engine_name)
 
     def _is_read_only(self, query: str) -> bool:
+        """Return True if *query* is empty or a single read-only SQL query."""
         if not query or not query.strip():
             return True
+        from teshq.core.models import SQLQuery
 
-        # Strip SQL comments to avoid false-positives (e.g., SELECT /* UPDATE */ id FROM users)
-        try:
-            import sqlparse
-            cleaned_query = sqlparse.format(query, strip_comments=True)
-        except Exception:
-            cleaned_query = query
-
-        # Strip string literals to avoid false positives (e.g., SELECT 'update')
-        stripped_query = re.sub(r"'(?:''|[^'])*'", "''", cleaned_query).upper()
-
-        mutating_keywords = {
-            "INSERT", "UPDATE", "DELETE", "DROP",
-            "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE"
-        }
-
-        for kw in mutating_keywords:
-            if re.search(rf"\b{kw}\b", stripped_query):
-                return False
-
-        return True
+        return SQLQuery(query=query).is_read_only()
 
     def execute_query_with_timeout(
         self,
@@ -411,8 +424,16 @@ class ConnectionManager:
             with self.get_connection(target_url, target_engine_name) as conn:
                 try:
                     result = conn.execute(text(query), parameters or {})
-                    rows = result.fetchall() if result.returns_rows else []
-                    columns = result.keys() if hasattr(result, "keys") else []
+                    if result.returns_rows:
+                        rows = result.fetchall()
+                        columns = list(result.keys())
+                    else:
+                        rows = []
+                        columns = []
+                        try:
+                            conn.commit()
+                        except Exception:
+                            pass
                     execution_time = time.time() - start_time
 
                     tags = {"engine": target_engine_name, "status": "success"}

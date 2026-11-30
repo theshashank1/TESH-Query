@@ -26,7 +26,8 @@ _SYSTEM_PROMPT = (
     "  - aggregations: GROUP BY / aggregate functions needed (e.g. 'COUNT orders', 'SUM revenue', 'RANK by sales')\n"
     "  - joins_needed: relationships to traverse (e.g. 'users.id = orders.user_id')\n"
     "Use the FK→ annotations in the schema to identify join paths. "
-    "Consider analytical patterns (window functions, running totals, trends) if the user asks for rankings, percentiles, or time-over-time metrics. "
+    "Consider analytical patterns (window functions, running totals, trends) "
+    "if the user asks for rankings, percentiles, or time-over-time metrics. "
     "Do NOT generate any SQL — return structured JSON only.\n\n"
     "Respond with ONLY valid JSON in this exact format:\n"
     '{"tables": [...], "filters": [...], "aggregations": [...], "joins_needed": [...]}'
@@ -41,6 +42,18 @@ _HUMAN_TEMPLATE = (
 
 # Regex to strip markdown code fences (```json ... ```)
 _MD_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def _extract_json_object(text: str) -> str:
+    """Strip markdown fences or surrounding prose to isolate a JSON object."""
+    fence_match = _MD_FENCE_RE.search(text)
+    if fence_match:
+        return fence_match.group(1).strip()
+    start_idx = text.find("{")
+    end_idx = text.rfind("}")
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        return text[start_idx : end_idx + 1].strip()
+    return text.strip()
 
 
 class QueryPlanner:
@@ -100,9 +113,11 @@ class QueryPlanner:
         for attempt in range(1, max_attempts + 1):
             try:
                 if callbacks:
-                    plan: QueryPlan = self._structured_llm.invoke(messages, config={"callbacks": callbacks})
+                    plan: Optional[QueryPlan] = self._structured_llm.invoke(messages, config={"callbacks": callbacks})
                 else:
-                    plan: QueryPlan = self._structured_llm.invoke(messages)
+                    plan = self._structured_llm.invoke(messages)
+                if plan is None:
+                    raise ValueError("LLM structured output returned None for QueryPlan")
                 elapsed_ms = int((time.time() - start) * 1000)
                 logger.success(
                     "Query plan generated",
@@ -149,13 +164,8 @@ class QueryPlanner:
                 else:
                     response = self._llm.invoke(messages)
                 content: str = response.content if hasattr(response, "content") else str(response)
-
-                # Strip markdown code fences if present
-                fence_match = _MD_FENCE_RE.search(content)
-                if fence_match:
-                    content = fence_match.group(1)
-
-                data = json.loads(content.strip())
+                content = _extract_json_object(content or "")
+                data = json.loads(content)
                 plan = QueryPlan.model_validate(data)
 
                 elapsed_ms = int((time.time() - start) * 1000)

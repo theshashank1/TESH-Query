@@ -5,14 +5,15 @@ Wires together schema loading, pruning, two-stage LLM generation,
 validation, normalization, execution, and telemetry.
 """
 
-import time
 import atexit
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
-from dataclasses import dataclass
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import weakref
 
 from teshq.core.exceptions import (
     LLMRateLimitError,
@@ -184,8 +185,15 @@ class TeshEngine:
         self._last_schema_str: Optional[str] = None
         self._last_plan = None
 
-        # Clean up local runtime on exit
-        atexit.register(self._cleanup_local_runtime)
+        # Unload local runtime on process shutdown without pinning dead TeshEngine instances
+        weak_self = weakref.ref(self)
+
+        def _cleanup_weak() -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst._cleanup_local_runtime()
+
+        atexit.register(_cleanup_weak)
 
     @property
     def db_url(self) -> Optional[str]:
@@ -335,6 +343,7 @@ class TeshEngine:
         event_callback: Optional[Callable[[Any], None]] = None,
         context: Optional[str] = None,
         connection: Optional[str] = None,
+        full_schema: bool = False,
     ) -> QueryResult:
         """
         Execute a natural language query end-to-end.
@@ -453,7 +462,13 @@ class TeshEngine:
                 self._retrievers[retriever_key] = retriever
 
             # Prune tables and format schema string based on active provider
-            if self._provider == "local":
+            if full_schema:
+                relevant_tables = graph.get_all_tables()
+                if self._provider == "local":
+                    schema_str = graph.compressed_schema_within_budget(relevant_tables, 2500)
+                else:
+                    schema_str = graph.compressed_schema(relevant_tables)
+            elif self._provider == "local":
                 budget_tokens = 2500
                 relevant_tables = retriever.retrieve(effective_query, top_k=10, budget_tokens=budget_tokens)
                 schema_str = graph.compressed_schema_within_budget(relevant_tables, budget_tokens)
@@ -544,7 +559,12 @@ class TeshEngine:
                 )
                 t0 = time.time()
                 rows, sql_text, parameters = self._execute_with_retry(
-                    sql_text, parameters, db_url=current_db_url, engine_name=active_conn_name
+                    sql_text,
+                    parameters,
+                    db_url=current_db_url,
+                    engine_name=active_conn_name,
+                    cancellation_token=cancellation_token,
+                    callbacks=[tracker],
                 )
                 exec_ms = int((time.time() - t0) * 1000)
                 _notify(5, "Executing against database", f"returned {len(rows)} row(s)")
@@ -593,6 +613,11 @@ class TeshEngine:
                     prompt_tokens = local_tokens["prompt_tokens"]
                     completion_tokens = local_tokens["completion_tokens"]
 
+            telemetry_model = (
+                self._azure_deployment
+                if self._provider == "azure"
+                else (self._model_name or "local-gguf")
+            )
             track_query_event(
                 plan_ms=plan_ms,
                 sql_ms=sql_ms,
@@ -601,9 +626,21 @@ class TeshEngine:
                 error_type=error_type if not success else None,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                model=self._model_name or "local-gguf",
+                model=telemetry_model,
                 provider=self._provider,
             )
+
+        from teshq.telemetry.pricing import TokenPricingCalculator
+
+        computed_tokens = prompt_tokens + completion_tokens
+        cost_estimate = TokenPricingCalculator.calculate_cost(
+            self._provider or "google",
+            self._model_name or "",
+            prompt_tokens,
+            completion_tokens,
+        )
+        if cost_estimate is None and self._provider == "google":
+            cost_estimate = (prompt_tokens / 1000 * 0.000075) + (completion_tokens / 1000 * 0.0003)
 
         return QueryResult(
             nl_query=nl_query,
@@ -618,11 +655,8 @@ class TeshEngine:
             schema_preview=schema_str,
             success=success,
             error=error,
-            cost_estimate_usd=(
-                (prompt_tokens / 1000 * 0.000075) + (completion_tokens / 1000 * 0.0003)
-                if self._provider == "google"
-                else 0.0
-            ),
+            total_tokens=computed_tokens,
+            cost_estimate_usd=cost_estimate or 0.0,
         )
 
     def _execute_with_retry(
@@ -631,6 +665,8 @@ class TeshEngine:
         parameters: Dict[str, Any],
         db_url: Optional[str] = None,
         engine_name: str = "default",
+        cancellation_token: Optional[Any] = None,
+        callbacks: Optional[List[Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], str, Dict[str, Any]]:
         """
         Execute SQL with self-healing retry and exponential backoff.
@@ -654,6 +690,8 @@ class TeshEngine:
 
         last_db_error: Optional[Exception] = None
         for attempt in range(1, db_retry_cfg.max_attempts + 1):
+            if cancellation_token:
+                cancellation_token.check_cancelled()
             try:
                 return execute_sql_query(db_url=target_db_url, query=sql, parameters=parameters), sql, parameters
             except Exception as exc:
@@ -665,6 +703,8 @@ class TeshEngine:
                         attempt=attempt,
                         delay_s=round(delay, 2),
                     )
+                    if cancellation_token:
+                        cancellation_token.check_cancelled()
                     time.sleep(delay)
                     last_db_error = exc
                     continue
@@ -692,6 +732,8 @@ class TeshEngine:
 
         for heal_round in range(1, max_heal_rounds + 1):
             try:
+                if cancellation_token:
+                    cancellation_token.check_cancelled()
                 logger.warning(
                     f"Self-healing round {heal_round}/{max_heal_rounds}",
                     error=error_history[-1],
@@ -710,19 +752,33 @@ class TeshEngine:
                         "you may need to JOIN multiple tables to access all required columns."
                     )
 
-                client = self._get_llm_client()
+                from teshq.core.dialect import detect_dialect
+                curr_dialect = detect_dialect(target_db_url)
+                if self._provider != "local" and target_db_url != self._db_url:
+                    from teshq.core.llm_client import CloudLLMClient
+                    client = CloudLLMClient(
+                        self._get_planner(),
+                        self._get_sql_gen_for_connection(curr_dialect, target_db_url),
+                    )
+                else:
+                    client = self._get_llm_client()
+
                 healed_sql_result = self._generate_with_rate_limit_backoff(
                     client,
                     self._last_nl_query,
                     self._last_schema_str,
                     self._last_plan,
                     error_hint=combined_hint,
+                    cancellation_token=cancellation_token,
+                    callbacks=callbacks,
                 )
                 healed_sql = healed_sql_result.query
-                healed_params = healed_sql_result.parameters or parameters
+                healed_params = (
+                    healed_sql_result.parameters
+                    if healed_sql_result.parameters is not None
+                    else {}
+                )
 
-                from teshq.core.dialect import detect_dialect
-                curr_dialect = detect_dialect(target_db_url)
                 validate_sql(healed_sql, dialect=str(curr_dialect))
                 healed_sql = normalize_sql(healed_sql)
 
@@ -737,6 +793,9 @@ class TeshEngine:
                 )
 
             except Exception as retry_error:
+                from teshq.events import QueryCancelledError
+                if isinstance(retry_error, QueryCancelledError):
+                    raise
                 logger.error(
                     f"Self-healing round {heal_round} failed",
                     original_error=str(first_error),
@@ -760,14 +819,24 @@ class TeshEngine:
         schema_str: str,
         plan: QueryPlan,
         error_hint: Optional[str] = None,
+        cancellation_token: Optional[Any] = None,
+        callbacks: Optional[List[Any]] = None,
     ) -> SQLQuery:
         """Call client.generate_sql with exponential backoff on 429 errors."""
         max_attempts = 3
         base_delay = 2.0
 
         for attempt in range(1, max_attempts + 1):
+            if cancellation_token:
+                cancellation_token.check_cancelled()
             try:
-                return client.generate_sql(nl_query, schema_str, plan, error_hint=error_hint)
+                return client.generate_sql(
+                    nl_query,
+                    schema_str,
+                    plan,
+                    error_hint=error_hint,
+                    callbacks=callbacks,
+                )
             except Exception as exc:
                 typed = classify_llm_error(exc)
                 if isinstance(typed, LLMRateLimitError) and attempt < max_attempts:
@@ -777,6 +846,8 @@ class TeshEngine:
                         attempt=attempt,
                         delay_s=round(delay, 2),
                     )
+                    if cancellation_token:
+                        cancellation_token.check_cancelled()
                     time.sleep(delay)
                     continue
                 raise

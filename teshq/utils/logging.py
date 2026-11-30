@@ -120,9 +120,11 @@ logger = TeshqLogger()
 
 # Function to configure global logger
 def configure_global_logger(enable_cli_output: bool = False, log_file_path: Optional[str] = None):
-    """Configure the global logger with CLI output and log file settings."""
-    global logger
-    logger = TeshqLogger(enable_cli_output=enable_cli_output, log_file_path=log_file_path)
+    """Configure the global logger in-place so existing module imports see updates."""
+    logger.enable_cli_output = enable_cli_output
+    if log_file_path:
+        logger.log_file_path = log_file_path
+    logger._setup_logger()
     return logger
 
 

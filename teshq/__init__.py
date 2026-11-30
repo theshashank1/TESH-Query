@@ -1,12 +1,15 @@
 """
-TESH-Query v2.2.0 — Natural Language to SQL Converter
+TESH-Query v3.0 — Natural Language to SQL Compiler & Multi-Database Execution Harness
 
 A production-grade library and CLI tool that converts natural language queries
-into SQL and executes them on your database using AI.
+into dialect-accurate, AST-validated SQL across relational databases, cloud data
+warehouses (Databricks, Snowflake, BigQuery, Redshift, Trino, Athena), and
+lakehouses (Delta Lake, DuckDB, Parquet).
 
 Supported LLM providers:
   - Google Gemini (default)
-  - Azure OpenAI
+  - Azure OpenAI / Azure AI Foundry
+  - Local GGUF models (offline via llama.cpp)
 
 ## Programmatic Usage
 

@@ -88,6 +88,33 @@ _URL_PREFIX_MAP = (
 )
 
 
+_SQLALCHEMY_BACKEND_MAP = {
+    "postgres": SQLDialect.POSTGRESQL,
+    "postgresql": SQLDialect.POSTGRESQL,
+    "cockroachdb": SQLDialect.POSTGRESQL,
+    "mysql": SQLDialect.MYSQL,
+    "mariadb": SQLDialect.MYSQL,
+    "mssql": SQLDialect.MSSQL,
+    "sqlserver": SQLDialect.MSSQL,
+    "sqlite": SQLDialect.SQLITE,
+    "oracle": SQLDialect.ORACLE,
+    "duckdb": SQLDialect.DUCKDB,
+    "parquet": SQLDialect.DUCKDB,
+    "clickhouse": SQLDialect.CLICKHOUSE,
+    "snowflake": SQLDialect.SNOWFLAKE,
+    "bigquery": SQLDialect.BIGQUERY,
+    "redshift": SQLDialect.REDSHIFT,
+    "databricks": SQLDialect.DATABRICKS,
+    "trino": SQLDialect.TRINO,
+    "presto": SQLDialect.PRESTO,
+    "delta": SQLDialect.DELTALAKE,
+    "deltalake": SQLDialect.DELTALAKE,
+    "lakehouse": SQLDialect.DELTALAKE,
+    "awsathena": SQLDialect.ATHENA,
+    "athena": SQLDialect.ATHENA,
+}
+
+
 def detect_dialect(db_url: Optional[str] = None) -> SQLDialect:
     """
     Detect SQL dialect from a database URL.
@@ -115,38 +142,8 @@ def detect_dialect(db_url: Optional[str] = None) -> SQLDialect:
     try:
         from sqlalchemy.engine import make_url
         backend = make_url(db_url).get_backend_name().lower()
-        if backend in ("postgres", "postgresql", "cockroachdb"):
-            return SQLDialect.POSTGRESQL
-        elif backend in ("mysql", "mariadb"):
-            return SQLDialect.MYSQL
-        elif backend in ("mssql", "sqlserver"):
-            return SQLDialect.MSSQL
-        elif backend == "sqlite":
-            return SQLDialect.SQLITE
-        elif backend == "oracle":
-            return SQLDialect.ORACLE
-        elif backend == "duckdb":
-            return SQLDialect.DUCKDB
-        elif backend == "clickhouse":
-            return SQLDialect.CLICKHOUSE
-        elif backend == "snowflake":
-            return SQLDialect.SNOWFLAKE
-        elif backend == "bigquery":
-            return SQLDialect.BIGQUERY
-        elif backend == "redshift":
-            return SQLDialect.REDSHIFT
-        elif backend == "databricks":
-            return SQLDialect.DATABRICKS
-        elif backend in ("trino",):
-            return SQLDialect.TRINO
-        elif backend in ("presto",):
-            return SQLDialect.PRESTO
-        elif backend in ("delta", "deltalake", "lakehouse"):
-            return SQLDialect.DELTALAKE
-        elif backend in ("awsathena", "athena"):
-            return SQLDialect.ATHENA
-        elif backend == "parquet":
-            return SQLDialect.DUCKDB
+        if backend in _SQLALCHEMY_BACKEND_MAP:
+            return _SQLALCHEMY_BACKEND_MAP[backend]
     except Exception:
         pass
 

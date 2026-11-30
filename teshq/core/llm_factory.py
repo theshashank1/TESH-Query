@@ -132,10 +132,6 @@ def _build_google_llm(
             "Set the GEMINI_API_KEY environment variable or pass api_key=."
         )
 
-    # Ensure the env var is set for the SDK
-    if not os.environ.get("GOOGLE_API_KEY"):
-        os.environ["GOOGLE_API_KEY"] = resolved_key
-
     resolved_model = model_name or "gemini-2.0-flash-lite"
 
     # langchain-google-genai >=4.0 moved top_k/top_p inside model_kwargs.

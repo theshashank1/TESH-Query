@@ -111,3 +111,130 @@ class TestConfigDashboard:
         assert "Database configuration cancelled." in result.stdout
         # Should not fall through to print the dashboard
         assert "⚙ TESHQ Configuration" not in result.stdout
+
+    @patch("teshq.cli.config.get_config_with_source")
+    def test_sqlite_missing_file_shows_file_not_found_instead_of_connected(self, mock_get_cfg, tmp_path):
+        missing = tmp_path / "missing_fmcg.sqlite"
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": f"sqlite:///{missing}",
+                "LLM_PROVIDER": "google",
+                "GEMINI_MODEL": "gemini-2.0-flash",
+                "OUTPUT_PATH": str(tmp_path),
+            },
+            {},
+        )
+        result = runner.invoke(app, ["--status"])
+        assert result.exit_code == 0
+        assert "File Not Found" in result.stdout
+
+    @patch("teshq.cli.config.get_config_with_source")
+    def test_sqlite_existing_file_shows_connected(self, mock_get_cfg, tmp_path):
+        existing = tmp_path / "existing.sqlite"
+        existing.write_bytes(b"")
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": f"sqlite:///{existing}",
+                "LLM_PROVIDER": "google",
+                "GEMINI_MODEL": "gemini-2.0-flash",
+                "OUTPUT_PATH": str(tmp_path),
+            },
+            {},
+        )
+        result = runner.invoke(app, ["--status"])
+        assert result.exit_code == 0
+        assert "Connected" in result.stdout
+
+    @patch(
+        "teshq.core.validation.ConfigValidator.validate_llm_connection",
+        return_value=(True, "LLM verification succeeded (azure / gpt-4o, 15ms)"),
+    )
+    @patch("teshq.core.validation.ConfigValidator.validate_database_connection", return_value=(True, "OK"))
+    @patch("teshq.cli.config.get_config_with_source")
+    def test_config_validate_tests_db_connection_once(
+        self, mock_get_cfg, mock_db_conn, mock_llm_conn, tmp_path
+    ):
+        db_file = tmp_path / "prod.sqlite"
+        db_file.write_bytes(b"")
+        out_dir = tmp_path / "out"
+        store_dir = tmp_path / "files"
+        out_dir.mkdir()
+        store_dir.mkdir()
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": f"sqlite:///{db_file}",
+                "LLM_PROVIDER": "azure",
+                "AZURE_OPENAI_API_KEY": "test-azure-key",
+                "AZURE_OPENAI_ENDPOINT": "https://example.openai.azure.com/",
+                "AZURE_OPENAI_DEPLOYMENT": "gpt-4o",
+                "OUTPUT_PATH": str(out_dir),
+                "FILE_STORE_PATH": str(store_dir),
+            },
+            {},
+        )
+        result = runner.invoke(app, ["validate"])
+        assert result.exit_code == 0
+        mock_db_conn.assert_called_once_with(f"sqlite:///{db_file}")
+        mock_llm_conn.assert_called_once()
+
+    @patch(
+        "teshq.core.validation.ConfigValidator.validate_llm_connection",
+        return_value=(False, "API authentication failed: Invalid Azure credentials"),
+    )
+    @patch("teshq.core.validation.ConfigValidator.validate_database_connection", return_value=(True, "OK"))
+    @patch("teshq.cli.config.get_config_with_source")
+    def test_config_validate_fails_when_live_llm_fails(
+        self, mock_get_cfg, mock_db_conn, mock_llm_conn, tmp_path
+    ):
+        db_file = tmp_path / "prod.sqlite"
+        db_file.write_bytes(b"")
+        out_dir = tmp_path / "out"
+        store_dir = tmp_path / "files"
+        out_dir.mkdir()
+        store_dir.mkdir()
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": f"sqlite:///{db_file}",
+                "LLM_PROVIDER": "azure",
+                "AZURE_OPENAI_API_KEY": "fake-invalid-key",
+                "AZURE_OPENAI_ENDPOINT": "https://example.openai.azure.com/",
+                "AZURE_OPENAI_DEPLOYMENT": "gpt-4o",
+                "OUTPUT_PATH": str(out_dir),
+                "FILE_STORE_PATH": str(store_dir),
+            },
+            {},
+        )
+        result = runner.invoke(app, ["validate"])
+        assert result.exit_code == 1
+        assert "Invalid Azure credentials" in result.stdout
+        mock_llm_conn.assert_called_once()
+
+    @patch("teshq.cli.config.get_config_with_source")
+    def test_mysql_dashboard_masks_password_without_double_at(self, mock_get_cfg, tmp_path):
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": "mysql://u:s3cr3t@db/shop",
+                "LLM_PROVIDER": "google",
+                "GEMINI_MODEL": "gemini-2.0-flash",
+                "OUTPUT_PATH": str(tmp_path),
+            },
+            {},
+        )
+        result = runner.invoke(app, ["--status"])
+        assert result.exit_code == 0
+        assert "mysql://u:*****@db/shop" in result.stdout
+        assert "@*****@" not in result.stdout
+
+        mock_get_cfg.return_value = (
+            {
+                "DATABASE_URL": "mysql://root@db/shop",
+                "LLM_PROVIDER": "google",
+                "GEMINI_MODEL": "gemini-2.0-flash",
+                "OUTPUT_PATH": str(tmp_path),
+            },
+            {},
+        )
+        result_no_pw = runner.invoke(app, ["--status"])
+        assert result_no_pw.exit_code == 0
+        assert "mysql://root@db/shop" in result_no_pw.stdout
+        assert "*****@" not in result_no_pw.stdout

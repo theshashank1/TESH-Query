@@ -11,6 +11,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from teshq.core.hardware import detect_hardware, recommend_quant, recommend_gpu_layers
+from teshq.core.inference import InferenceRuntime, InferenceConfig
+from teshq.core.grammar import get_sql_grammar
+from teshq.core.model_manager import ModelManager, REGISTRY
+
 
 @pytest.fixture(autouse=True)
 def mock_llama_cpp_module():
@@ -24,12 +29,6 @@ def mock_llama_cpp_module():
             sys.modules.pop('llama_cpp', None)
         else:
             sys.modules['llama_cpp'] = original
-
-
-from teshq.core.hardware import detect_hardware, recommend_quant, recommend_gpu_layers
-from teshq.core.inference import InferenceRuntime, InferenceConfig
-from teshq.core.grammar import get_sql_grammar
-from teshq.core.model_manager import ModelManager, REGISTRY
 
 
 class TestHardwareDetection(unittest.TestCase):
@@ -189,7 +188,8 @@ class TestLocalPlannerSchemaAgnostic(unittest.TestCase):
         """Planner should find numeric columns by type (DECIMAL, REAL) not just by name."""
         client = self._make_client()
         schema = (
-            "TABLE tickets(ticket_id PK, resolution_time_hrs REAL, customer_satisfaction_score REAL, assignee_id FK→agents.agent_id)\n"
+            "TABLE tickets(ticket_id PK, resolution_time_hrs REAL, "
+            "customer_satisfaction_score REAL, assignee_id FK→agents.agent_id)\n"
             "TABLE agents(agent_id PK, agent_name VARCHAR(100))\n"
             "\n"
             "JOINS:\n"

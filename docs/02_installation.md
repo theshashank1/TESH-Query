@@ -42,7 +42,7 @@ Install the exact database connector required for your environment:
 | **Amazon Redshift** | `pip install "teshq[redshift]"` | `sqlalchemy-redshift` |
 | **DuckDB / Lakehouse** | `pip install "teshq[duckdb]"` | `duckdb`, `duckdb-engine` |
 | **ClickHouse (OLAP)** | `pip install "teshq[clickhouse]"` | `clickhouse-connect` |
-| **PostgreSQL (Pure Python)** | `pip install "teshq[postgres]"` | `asyncpg` (Works on Python 3.10–3.14+) |
+| **PostgreSQL** | `pip install "teshq[postgres]"` | `psycopg[binary]`, `asyncpg` (Python 3.10–3.14+) |
 | **PostgreSQL (Binary)** | `pip install "teshq[postgres-binary]"` | `psycopg2-binary` |
 | **MySQL / MariaDB** | `pip install "teshq[mysql]"` | `PyMySQL`, `mysql-connector-python` |
 | **Microsoft SQL Server** | `pip install "teshq[mssql]"` | `pymssql` |

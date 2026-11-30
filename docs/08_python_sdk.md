@@ -212,7 +212,7 @@ cross_res = client.query_cross_db(
             alias="fin"
         )
     ],
-    join_key="month",
+    join_keys=["month"],
     join_type="inner"
 )
 print(cross_res.dataframe.head())

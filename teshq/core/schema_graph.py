@@ -10,6 +10,28 @@ from typing import Any, Dict, List, Optional, Set
 from pydantic import BaseModel
 
 
+def split_schema_cols(cols_str: str) -> List[str]:
+    """Parse column definitions from schema string, respecting nested parentheses for types like DECIMAL(10, 2)."""
+    cols = []
+    current = []
+    depth = 0
+    for char in cols_str:
+        if char == "(":
+            depth += 1
+            current.append(char)
+        elif char == ")":
+            depth = max(0, depth - 1)
+            current.append(char)
+        elif char == "," and depth == 0:
+            cols.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if current:
+        cols.append("".join(current).strip())
+    return [c for c in cols if c]
+
+
 class JoinEdge(BaseModel):
     """Represents a foreign-key join relationship between two tables."""
 
@@ -113,12 +135,54 @@ class SchemaGraph(BaseModel):
         if not target_path or not target_path.exists():
             return cls(tables={}, joins=[], summary="")
 
+        if target_path.suffix.lower() != ".json":
+            try:
+                content = target_path.read_text(encoding="utf-8")
+                return cls.from_text(content)
+            except Exception:
+                return cls(tables={}, joins=[], summary="")
+
         try:
             with open(target_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             return cls.from_introspected(data)
         except Exception:
             return cls(tables={}, joins=[], summary="")
+
+    @classmethod
+    def from_text(cls, schema_text: str, dialect: str = "generic") -> "SchemaGraph":
+        """Parse a compressed schema text string into a SchemaGraph."""
+        import re
+
+        tables: Dict[str, List[str]] = {}
+        joins: List[JoinEdge] = []
+        for raw_line in (schema_text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.upper().startswith("TABLE "):
+                m = re.match(r"TABLE\s+([a-zA-Z0-9_.]+)\s*\((.*)\)", line, re.IGNORECASE)
+                if m:
+                    tbl_name = m.group(1)
+                    cols_blob = m.group(2).strip()
+                    cols = split_schema_cols(cols_blob) if cols_blob else []
+                    tables[tbl_name] = cols
+            elif "→" in line or "->" in line:
+                sep = "→" if "→" in line else "->"
+                parts = line.split(sep, 1)
+                if len(parts) == 2 and "." in parts[0] and "." in parts[1]:
+                    lt, lc = parts[0].strip().rsplit(".", 1)
+                    rt, rc = parts[1].strip().rsplit(".", 1)
+                    joins.append(
+                        JoinEdge(
+                            left_table=lt,
+                            right_table=rt,
+                            left_column=lc,
+                            right_column=rc,
+                        )
+                    )
+        summary = cls._build_summary(tables, joins)
+        return cls(tables=tables, joins=joins, summary=summary, dialect=dialect)
 
     def get_all_tables(self) -> List[str]:
         """Return list of all table names."""
@@ -129,10 +193,20 @@ class SchemaGraph(BaseModel):
         descriptors = self.tables.get(table_name, [])
         cols = []
         for desc in descriptors:
-            parts = desc.split()
-            name = parts[0] if parts else ""
-            is_pk = "PK" in parts
-            ctype = parts[1] if len(parts) > 1 and not is_pk and not parts[1].startswith("FK→") else "TEXT"
+            stripped = desc.strip()
+            if not stripped:
+                continue
+            name, _, rest = stripped.partition(" ")
+            rest = rest.strip()
+            tokens = rest.split()
+            is_pk = "PK" in tokens
+            if is_pk:
+                rest_no_pk = " ".join(tok for tok in tokens if tok != "PK").strip()
+                ctype = rest_no_pk if rest_no_pk and not rest_no_pk.startswith("FK→") else "TEXT"
+            elif not rest or rest.startswith("FK→"):
+                ctype = "TEXT"
+            else:
+                ctype = rest
             cols.append({"name": name, "type": ctype, "primary_key": is_pk})
         return cols
 
@@ -172,7 +246,7 @@ class SchemaGraph(BaseModel):
             List of column name strings (e.g. ["id", "name", "created_at"]).
         """
         col_descriptors = self.tables.get(table_name, [])
-        return [desc.split()[0] for desc in col_descriptors]
+        return [desc.split()[0] for desc in col_descriptors if desc and desc.strip()]
 
     def compressed_schema(self, table_names: List[str]) -> str:
         """
@@ -227,6 +301,8 @@ class SchemaGraph(BaseModel):
             if table_name in self.tables:
                 compact_cols = []
                 for col_desc in self.tables[table_name]:
+                    if not col_desc or not col_desc.strip():
+                        continue
                     if " PK" in col_desc or " FK→" in col_desc:
                         compact_cols.append(col_desc)
                     else:
@@ -257,6 +333,8 @@ class SchemaGraph(BaseModel):
             if table_name in self.tables:
                 filtered_cols = []
                 for col_desc in self.tables[table_name]:
+                    if not col_desc or not col_desc.strip():
+                        continue
                     col_name = col_desc.split()[0]
                     if " PK" in col_desc or " FK→" in col_desc:
                         filtered_cols.append(col_desc)
@@ -274,7 +352,7 @@ class SchemaGraph(BaseModel):
                             "total", "price", "quantity", "cost", "count",
                         ]):
                             filtered_cols.append(col_name)
-                if not filtered_cols:
+                if not filtered_cols and self.tables[table_name]:
                     filtered_cols = [self.tables[table_name][0]]
                 cols_str = ", ".join(filtered_cols)
                 lines.append(f"TABLE {table_name}({cols_str})")

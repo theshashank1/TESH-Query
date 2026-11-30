@@ -28,6 +28,11 @@ _OPT_OUT_FILE = Path.home() / ".teshq" / "telemetry_opt_out"
 _LOCAL_LOG = Path.home() / ".teshq" / "metrics" / "usage_metrics.jsonl"
 
 
+def _opt_out_file() -> Path:
+    from teshq.config.paths import TESHQ_DIR
+    return TESHQ_DIR / "telemetry_opt_out"
+
+
 def _metrics_file() -> Path:
     from teshq.config.paths import TESHQ_DIR
     metrics_dir = TESHQ_DIR / "metrics"
@@ -44,20 +49,21 @@ def is_telemetry_enabled() -> bool:
     import os
     if os.getenv(_OPT_OUT_ENV, "").lower() in ("1", "true", "yes"):
         return False
-    if _OPT_OUT_FILE.exists():
+    if _opt_out_file().exists():
         return False
     return True
 
 
 def set_telemetry_enabled(enabled: bool) -> None:
     """Enable or disable telemetry (persisted to disk)."""
+    opt_file = _opt_out_file()
     try:
-        _OPT_OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        opt_file.parent.mkdir(parents=True, exist_ok=True)
         if enabled:
-            if _OPT_OUT_FILE.exists():
-                _OPT_OUT_FILE.unlink()
+            if opt_file.exists():
+                opt_file.unlink()
         else:
-            _OPT_OUT_FILE.touch()
+            opt_file.touch()
     except OSError:
         pass
 

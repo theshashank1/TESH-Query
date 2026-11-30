@@ -23,7 +23,7 @@ Regular expressions are fundamentally incapable of securing SQL queries because:
 2. **Quoted Literals:** A benign string matching a keyword (e.g. `WHERE status = 'drop'`) triggers false positives in regex.
 3. **Nested & Dynamic CTEs:** Complex queries with multiple subqueries require structural parsing to identify the true root expression.
 
-TESH-Query utilizes full **Abstract Syntax Tree (AST)** parsing powered by `sqlglot` to inspect query semantics structurally.
+TESH-Query utilizes **Abstract Syntax Tree (AST)** & token inspection powered by `sqlparse` to inspect query semantics structurally (including top-level CTE unwrapping).
 
 ---
 
@@ -49,11 +49,11 @@ When an unauthorized statement is detected:
 
 ---
 
-## 🔒 Read-Only Enforcement & CTEs
+## 🔒 Read-Only & CTE Safety
 
-By default, TESH-Query operates in strict **Read-Only Mode**:
-- Root expressions must evaluate to `SELECT` statements or `WITH ... SELECT` Common Table Expressions (CTEs).
-- Multi-statement execution (e.g. `SELECT 1; DROP TABLE x;`) is explicitly prohibited.
+By default, `TeshQuery.execute_query(..., read_only=True)` and federated subqueries enforce strict **Read-Only Mode**:
+- Root expressions must evaluate to single read-only `SELECT`, `VALUES`, or `WITH ... SELECT` Common Table Expressions (CTEs).
+- CTE smuggling (e.g. `WITH c AS (SELECT 1) DROP TABLE users;` or outer `DELETE` missing a `WHERE`) and multi-statement execution are blocked.
 
 ---
 
@@ -72,17 +72,18 @@ DELETE FROM cart_items;
 
 ---
 
-## 📋 Schema Boundary Whitelisting
+## 📋 AST Validator API
 
-When introspecting a database, TESH-Query constructs a whitelist of known tables. If an LLM-generated query attempts to access tables outside this boundary (e.g. attempting to read internal system tables or schemas):
+Programmatic validation runs through `teshq.core.sql_validator.validate_sql`:
 
 ```python
-is_valid, reason = validator.validate_query(
-    sql="SELECT * FROM pg_catalog.pg_shadow;",
-    allowed_tables=["orders", "products", "customers"]
-)
-# is_valid -> False
-# reason -> "Query references unauthorized table 'pg_shadow'."
+from teshq.core.sql_validator import validate_sql
+from teshq.core.validation import ValidationError
+
+try:
+    validate_sql("SELECT * FROM users;", dialect="PostgreSQL")
+except ValidationError as exc:
+    print(exc.message)  # "SELECT * is not allowed. Specify explicit column names."
 ```
 
 ---

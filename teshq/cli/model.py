@@ -221,9 +221,8 @@ def pull_model(
 
         success(f"Model downloaded successfully to: {local_path}")
         tip("To use this model, configure TESHQ:")
-        console.print(
-            f"  [bold {Colors.PRIMARY}]teshq config --local-model-path \"{local_path}\" --llm-provider local[/bold {Colors.PRIMARY}]\n"
-        )
+        cmd_hint = f'teshq config --local-model-path "{local_path}" --llm-provider local'
+        console.print(f"  [bold {Colors.PRIMARY}]{cmd_hint}[/bold {Colors.PRIMARY}]\n")
 
     except typer.Exit:
         raise

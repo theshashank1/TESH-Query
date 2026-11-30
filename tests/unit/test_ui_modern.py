@@ -56,6 +56,21 @@ class TestDesignSystem:
         assert Colors.SURFACE == Colors.SURFACE_1
         assert Colors.BORDER == Colors.BORDER_DEFAULT
 
+    def test_utils_ui_colors_unified_with_theme(self):
+        """Verify utils/ui.py Colors mirrors the Slate & Ocean Teal theme palette."""
+        from teshq.utils.ui import Colors as LegacyColors
+
+        assert Colors.TEXT_PRIMARY == "default"
+        assert Colors.TEXT_SECONDARY == "default"
+        assert LegacyColors.PRIMARY == Colors.PRIMARY
+        assert LegacyColors.SUCCESS == Colors.SUCCESS
+        assert LegacyColors.WARNING == Colors.WARNING
+        assert LegacyColors.ERROR == Colors.ERROR
+        assert LegacyColors.INFO == Colors.INFO
+        assert LegacyColors.ACCENT == Colors.AI_ACCENT
+        assert LegacyColors.MUTED == Colors.TEXT_TERTIARY
+        assert LegacyColors.BORDER == Colors.BORDER_DEFAULT
+
     def test_icons_prompt_symbol(self):
         """Verify the minimal prompt symbol."""
         p = Icons.prompt()
@@ -364,3 +379,32 @@ class TestAIContext:
             ["customers", "customer_orders", "customer_addresses"],
         )
         assert isinstance(hint, Text)
+
+
+class TestVisualCoherence:
+    """Tests for unified REPL & card visual coherence upgrades."""
+
+    def test_slash_commands_include_exit(self):
+        """Verify /exit is listed in palette slash commands."""
+        from teshq.cli.ui.palette import SLASH_COMMANDS
+
+        assert any(cmd == "/exit" for cmd, _ in SLASH_COMMANDS)
+
+    def test_command_block_uses_single_outer_panel_for_sql(self):
+        """Verify CommandBlock avoids nested SQL Panel inside the outer block frame."""
+        from io import StringIO
+        from rich.console import Console
+        from rich.syntax import Syntax
+
+        blk = CommandBlock("count users", block_number=1).set_sql("SELECT COUNT(*) FROM users", dialect="mysql")
+        panel = blk.render()
+        renderables = getattr(panel.renderable, "renderables", [])
+        assert not any(isinstance(item, Panel) for item in renderables)
+        assert any(isinstance(item, Syntax) for item in renderables)
+
+        buf = StringIO()
+        Console(file=buf, width=100, force_terminal=False).print(panel)
+        out = buf.getvalue()
+        assert "SQL" in out
+        assert "MYSQL" in out
+        assert "SELECT COUNT(*)" in out

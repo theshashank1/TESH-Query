@@ -243,15 +243,19 @@ def save_to_sqlite(
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
 
-        with sqlite3.connect(db_path) as conn:
-            # Validate table_name against a safe SQL identifier pattern
-            import re as _re
-            if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
-                raise ValueError(
-                    f"Unsafe table name '{table_name}'. "
-                    "Use only letters, digits, and underscores, starting with a letter or underscore."
-                )
-            df.to_sql(table_name, conn, if_exists=if_exists, index=index, **kwargs)
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                # Validate table_name against a safe SQL identifier pattern
+                import re as _re
+                if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
+                    raise ValueError(
+                        f"Unsafe table name '{table_name}'. "
+                        "Use only letters, digits, and underscores, starting with a letter or underscore."
+                    )
+                df.to_sql(table_name, conn, if_exists=if_exists, index=index, **kwargs)
+        finally:
+            conn.close()
 
         try:
             os.chmod(db_path, 0o600)
@@ -292,13 +296,18 @@ def save_to_parquet(df: Union[pd.DataFrame, Any], filename: str, index: bool = F
             df.to_parquet(filename, index=index, **kwargs)
         except Exception as err:
             # Fallback to DuckDB native COPY if pyarrow engine in pandas is missing
+            con = None
             try:
                 import duckdb
                 con = duckdb.connect()
                 con.register("df_tmp", df)
-                con.execute(f"COPY df_tmp TO '{filename}' (FORMAT PARQUET)")
+                safe_filename = str(filename).replace("'", "''")
+                con.execute(f"COPY df_tmp TO '{safe_filename}' (FORMAT PARQUET)")
             except Exception:
                 raise err
+            finally:
+                if con is not None:
+                    con.close()
         try:
             os.chmod(filename, 0o600)
         except Exception:

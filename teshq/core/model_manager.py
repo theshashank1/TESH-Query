@@ -128,8 +128,9 @@ class ModelManager:
 
         logger.info(f"Downloading from {url} to {dest_path}...")
 
+        tmp_path = dest_path.with_name(f".{dest_path.name}.part")
         try:
-            response = requests.get(url, stream=True)
+            response = requests.get(url, stream=True, timeout=(15, 120))
             if response.status_code != 200:
                 raise RuntimeError(
                     f"Failed to fetch model from HF. HTTP Status: {response.status_code}. "
@@ -140,16 +141,22 @@ class ModelManager:
             block_size = 1024 * 1024  # 1MB
 
             downloaded = 0
-            with open(dest_path, "wb") as f:
+            with open(tmp_path, "wb") as f:
                 for data in response.iter_content(block_size):
                     f.write(data)
                     downloaded += len(data)
                     if progress_callback:
                         progress_callback(downloaded, total_size)
-        except requests.RequestException as e:
-            if dest_path.exists():
-                dest_path.unlink()
-            raise RuntimeError(f"Network error while downloading model: {e}") from e
+            os.replace(tmp_path, dest_path)
+        except Exception as e:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            if isinstance(e, requests.RequestException):
+                raise RuntimeError(f"Network error while downloading model: {e}") from e
+            raise
 
         return str(dest_path)
 

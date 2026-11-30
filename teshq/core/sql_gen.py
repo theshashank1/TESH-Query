@@ -26,13 +26,16 @@ Schema format: TABLE name (col TYPE [PK] [NN] [FK→other_table.col], ...)
 Generation rules:
 - Generate ONLY valid {dialect} SQL syntax. Do NOT use syntax from other databases.
 - Embed literal values directly in the SQL. Do NOT use :param_name placeholders or bind parameters.
-- Select ONLY the columns the user explicitly asked for — nothing more, nothing less. Do not add extra columns like IDs unless the user requested them.
-- EXCEPTION: When the user asks to "show all", "list all", or "display all" from a table without specifying particular columns, include ALL columns from the primary table.
+- Select ONLY the columns the user explicitly asked for — nothing more, nothing less.
+  Do not add extra columns like IDs unless the user requested them.
+- EXCEPTION: When the user asks to "show all", "list all", or "display all" from a table
+  without specifying particular columns, include ALL columns from the primary table.
 - Use explicit column names — never SELECT *.
 - Use table aliases for every table in multi-table queries.
 - Follow FK→ annotations to determine correct JOIN columns.
 - Prefer INNER JOIN unless an outer join is clearly required.
-- For aggregations, the GROUP BY clause must contain ONLY the non-aggregated columns that appear in the SELECT clause. Do NOT add extra columns (like IDs) to GROUP BY if they are not in the SELECT.
+- For aggregations, the GROUP BY clause must contain ONLY the non-aggregated columns in SELECT.
+  Do NOT add extra columns (like IDs) to GROUP BY if they are not in the SELECT.
 - ORDER BY requires an explicit column; never ORDER BY a bare number.
 - Default to SELECT; only use INSERT/UPDATE/DELETE when the query explicitly requests it.
 - Never emit DROP, TRUNCATE, or ALTER statements.
@@ -63,7 +66,13 @@ class SQLGenerator:
     Accepts any LangChain BaseChatModel (Gemini, Azure OpenAI, etc.).
     """
 
-    def __init__(self, llm: Any, provider: str = "google", dialect: Optional[SQLDialect] = None, db_url: Optional[str] = None):
+    def __init__(
+        self,
+        llm: Any,
+        provider: str = "google",
+        dialect: Optional[SQLDialect] = None,
+        db_url: Optional[str] = None,
+    ):
         self._llm = llm
         self._provider = provider.lower()
         self._dialect = dialect or SQLDialect.GENERIC
@@ -98,9 +107,12 @@ class SQLGenerator:
     @retry_with_backoff(API_RETRY_CONFIG)
     def _call_llm_with_retry(self, messages, callbacks):
         if self._provider == "azure":
-            return self._invoke_azure(messages, callbacks)
+            result = self._invoke_azure(messages, callbacks)
         else:
-            return self._structured_llm.invoke(messages, config={"callbacks": callbacks} if callbacks else None)
+            result = self._structured_llm.invoke(messages, config={"callbacks": callbacks} if callbacks else None)
+        if result is None:
+            raise ValueError("LLM structured output returned None for SQLQuery")
+        return result
 
     def generate(
         self,
@@ -198,23 +210,37 @@ class SQLGenerator:
                 "Embed all literal values directly in the SQL — do NOT use :param_name placeholders.\n"
                 "Select ONLY the columns the user asked for — no extra columns.\n\n"
                 "Output your answer as a JSON object with exactly two keys: "
-                "\"query\" (the SQL string) and \"parameters\" (an object, always {{}}).\n"
-                "Example: {{\"query\": \"SELECT ...\", \"parameters\": {{}}}}\n"
+                "\"query\" (the SQL string) and \"parameters\" (an object, always {}).\n"
+                "Example: {\"query\": \"SELECT ...\", \"parameters\": {}}\n"
                 "No markdown, no explanation — raw JSON only."
             )
         )
-        response = self._plain_llm.invoke(messages + [json_instruction], config={"callbacks": callbacks} if callbacks else None)
-        raw = response.content.strip()
+        response = self._plain_llm.invoke(
+            messages + [json_instruction], config={"callbacks": callbacks} if callbacks else None
+        )
+        raw = ((response.content if hasattr(response, "content") else str(response)) or "").strip()
 
-        # Strip accidental markdown fences
+        # Strip accidental markdown fences or surrounding prose
         if "```" in raw:
             import re as _re
-            raw = _re.sub(r"```(?:json)?\n?", "", raw).replace("```", "").strip()
+            fence_match = _re.search(r"```(?:json)?\s*(.*?)\s*```", raw, _re.DOTALL)
+            raw = (
+                fence_match.group(1).strip()
+                if fence_match
+                else _re.sub(r"```(?:json)?\n?", "", raw).replace("```", "").strip()
+            )
+        if raw and not raw.lstrip().startswith("{"):
+            s_idx = raw.find("{")
+            e_idx = raw.rfind("}")
+            if s_idx != -1 and e_idx > s_idx:
+                raw = raw[s_idx : e_idx + 1]
 
         data = json.loads(raw)
+        if not isinstance(data, dict) or "query" not in data:
+            raise ValueError("Azure response JSON missing required 'query' field")
         return SQLQuery(
             query=data["query"],
-            parameters=data.get("parameters", {}),
+            parameters=data.get("parameters", {}) or {},
         )
 
 

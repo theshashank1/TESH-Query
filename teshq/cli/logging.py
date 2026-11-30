@@ -1,8 +1,8 @@
 """
 Structured CLI logging system for TESH-Query.
 
-Provides opt-in logging functionality that writes command logs to files 
-instead of cluttering the terminal, with support for configuration-based 
+Provides opt-in logging functionality that writes command logs to files
+instead of cluttering the terminal, with support for configuration-based
 default behavior.
 """
 
@@ -95,8 +95,9 @@ class CLILogger:
             main_logger.addHandler(self.file_handler)
             main_logger.setLevel(logging.DEBUG)
 
-            # Disable propagation on command logger to avoid double-writing
-            self.command_logger.propagate = False
+            # Propagate records to main teshq logger where file_handler is attached
+            # so logs are written once without duplicate handlers.
+            self.command_logger.propagate = True
             self.command_logger.setLevel(logging.DEBUG)
 
             # Log startup message
@@ -139,41 +140,76 @@ class CLILogger:
         import re
         safe_args = args.copy()
         for key, value in safe_args.items():
-            if isinstance(value, str) and any(kw in key.lower() for kw in ("url", "uri", "connection", "db")):
-                safe_args[key] = re.sub(r':([^:@/]+)@', ':***@', value)
+            kl = key.lower()
+            if any(kw in kl for kw in ("password", "secret", "token", "api_key", "key")):
+                safe_args[key] = "***" if value else value
+            elif isinstance(value, str) and any(kw in kl for kw in ("url", "uri", "connection", "db")):
+                safe_args[key] = re.sub(r":([^:@/]+)@", ":***@", value)
         self.log_info("Command started", args=safe_args)
 
     def log_command_end(self, success: bool, duration_seconds: float, **kwargs):
         """Log command completion."""
         status = "SUCCESS" if success else "FAILED"
-        self.log_info(f"Command completed: {status}",
-                     duration_seconds=duration_seconds, **kwargs)
+        self.log_info(
+            f"Command completed: {status}",
+            duration_seconds=duration_seconds,
+            **kwargs,
+        )
 
-    def log_query_execution(self, query: str, parameters: Dict[str, Any],
-                           row_count: int, execution_time_ms: float):
+    def log_query_execution(
+        self,
+        query: str,
+        parameters: Dict[str, Any],
+        row_count: int,
+        execution_time_ms: float,
+    ):
         """Log query execution details."""
-        self.log_info("Query executed",
-                     query=query[:200] + "..." if len(query) > 200 else query,
-                     parameters=parameters,
-                     row_count=row_count,
-                     execution_time_ms=execution_time_ms)
+        self.log_info(
+            "Query executed",
+            query=query[:200] + "..." if len(query) > 200 else query,
+            parameters=parameters,
+            row_count=row_count,
+            execution_time_ms=execution_time_ms,
+        )
 
     def log_token_usage(self, tokens: int, cost: float, model: str):
         """Log LLM token usage."""
-        self.log_info("LLM token usage",
-                     tokens=tokens, cost=cost, model=model)
+        self.log_info(
+            "LLM token usage",
+            tokens=tokens,
+            cost=cost,
+            model=model,
+        )
 
     def log_configuration_change(self, setting: str, old_value: Any, new_value: Any):
         """Log configuration changes."""
-        self.log_info("Configuration changed",
-                     setting=setting, old_value=old_value, new_value=new_value)
+        is_sensitive = any(
+            kw in (setting or "").lower()
+            for kw in ("key", "secret", "password", "token", "url")
+        )
+        safe_old = "***" if is_sensitive and old_value else old_value
+        safe_new = "***" if is_sensitive and new_value else new_value
+        self.log_info(
+            "Configuration changed",
+            setting=setting,
+            old_value=safe_old,
+            new_value=safe_new,
+        )
 
-    def log_file_operation(self, operation: str, file_path: str,
-                          success: bool, size_bytes: Optional[int] = None):
+    def log_file_operation(
+        self,
+        operation: str,
+        file_path: str,
+        success: bool,
+        size_bytes: Optional[int] = None,
+    ):
         """Log file operations like save/export."""
-        self.log_info(f"File operation: {operation}",
-                     file_path=file_path, success=success,
-                     size_bytes=size_bytes)
+        self.log_info(
+            f"File operation: {operation}",
+            file_path=file_path,
+            success=success,
+            size_bytes=size_bytes,
+        )
 
     def cleanup(self):
         """Clean up logging resources."""
@@ -193,7 +229,7 @@ class CLILogger:
             # Print log file location to user
             if self.log_file_path and self.log_file_path.exists():
                 from teshq.utils.ui import info
-                info(f"📁 Command logs saved to: {self.log_file_path}")
+                info(f"Command logs saved to: {self.log_file_path}")
 
     def _cleanup_old_logs(self):
         """Remove old log files to prevent disk space issues."""

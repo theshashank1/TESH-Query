@@ -14,33 +14,31 @@ from typing import Dict, Optional
 from teshq.config.paths import SECRETS_FILE, ensure_teshq_dir
 
 # Keys considered sensitive — stored only in the secrets file
-SECRET_KEYS = {"DATABASE_URL", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY"}
+SECRET_KEYS = {"DATABASE_URL", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT"}
 
 
 def _read_env_file(path: Path) -> Dict[str, str]:
     """
     Parse a file of KEY=VALUE lines into a dictionary.
 
-    Blank lines and comments are ignored. Keys and values are stripped of whitespace.
-
-    Parameters:
-        path (Path): Path to the KEY=VALUE file to read.
-
-    Returns:
-        Dict[str, str]: Mapping of keys to their corresponding values from the file.
+    Blank lines and comments are ignored. Keys and values are stripped of whitespace
+    and matching single/double quotes.
     """
     result: Dict[str, str] = {}
     if not path.exists():
         return result
     try:
-        with open(path, "r") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
                 if "=" in line:
                     key, _, value = line.partition("=")
-                    result[key.strip()] = value.rstrip("\r\n")
+                    v = value.strip()
+                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                        v = v[1:-1]
+                    result[key.strip()] = v
     except OSError:
         pass
     return result
@@ -63,16 +61,26 @@ def _write_env_file(path: Path, data: Dict[str, str]) -> None:
     """
     Write key/value pairs to a file in KEY=VALUE format atomically with 0o600 permissions.
     """
+    import tempfile
+
     ensure_teshq_dir()
     content = "".join(f"{k}={v}\n" for k, v in data.items())
-    temp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.", text=False)
     try:
-        os.write(fd, content.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(temp_path, path)
+        try:
+            os.chmod(temp_path, 0o600)
+            os.write(fd, content.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp_path, path)
+    except Exception:
+        if os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        raise
 
 
 def load_secrets() -> Dict[str, str]:
@@ -126,6 +134,18 @@ def save_secrets(data: Dict[str, Optional[str]]) -> bool:
                 existing[key] = str(value)
 
         _write_env_file(SECRETS_FILE, existing)
+        for key, value in data.items():
+            if not _is_allowed_secret_key(key):
+                continue
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+        try:
+            import teshq.config.settings as settings_mod
+            settings_mod._settings_cache = None
+        except Exception:
+            pass
         return True
     except OSError as exc:
         # Avoid crashing the CLI; caller can surface the error

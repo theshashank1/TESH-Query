@@ -84,18 +84,16 @@ A single-step prompt from natural language to SQL often hallucinates join condit
 ### 4. Abstract Syntax Tree (AST) Security Firewall (`teshq/core/sql_validator.py`)
 
 Before any SQL statement is sent to the database connection pool, it must clear the AST Security Firewall:
-- **AST Parsing:** Deconstructs the statement using `sqlglot` and lexical tokenizers.
-- **Read-Only Enforcement:** Enforces that statements begin with `SELECT` or `WITH` CTE expressions unless explicit update permissions are active.
-- **Destructive Operation Blocking:** Unconditionally rejects statements containing `DROP`, `TRUNCATE`, `ALTER`, `CREATE`, `REPLACE`, `GRANT`, or `REVOKE`.
-- **Unconstrained Update Protection:** Prohibits `UPDATE` or `DELETE` operations lacking an explicit `WHERE` clause to prevent accidental catastrophic data wipes.
-- **Schema Boundary Whitelisting:** Validates that referenced table names belong to the introspected schema graph.
+- **AST Parsing:** Deconstructs the statement using `sqlparse` lexical and statement tokenizers.
+- **Read-Only / Constraint Enforcement:** Hard-blocks DDL, admin, multi-statement, CTE smuggling (`WITH ... DROP/DELETE`), and `SELECT *` bypasses, while requiring outer `WHERE` clauses on any `UPDATE`/`DELETE`.
+- **Destructive Operation Blocking:** Unconditionally rejects statements containing `DROP`, `TRUNCATE`, `ALTER`, `CREATE`, `INSERT`, `MERGE`, `CALL`, `PRAGMA`, `GRANT`, or `REVOKE`.
 
 ---
 
 ### 5. Multi-Database Federation Engine (`teshq/core/federation.py`)
 
 For modern data stacks where information is distributed across independent databases:
-- **`NamedConnectionManager`:** Manages $N$ named database connections with isolated connection pools and credential masking.
+- **`ConnectionManager`:** Manages $N$ named database connections with isolated connection pools and credential masking.
 - **`CrossDatabaseOrchestrator`:** Accepts a `CrossDatabasePlan` with independent `SubquerySpec` definitions.
 - **Concurrent Execution:** Dispatches subqueries concurrently using `concurrent.futures.ThreadPoolExecutor(max_workers=min(len(subqueries), 8))`.
 - **Vectorized In-Memory Joins:** Executes vectorized DataFrame joins in memory (`inner`, `left`, `right`, `outer`), sanitizing join keys with vector operations.

@@ -11,7 +11,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, List
 
-
+from rich import box
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -99,10 +99,10 @@ def render_results_table(
         show_header=True,
         header_style=f"bold {Colors.PRIMARY}",
         border_style=Colors.BORDER_SUBTLE,
-        box=ROUNDED_BOX,
+        box=box.SIMPLE_HEAD,
         expand=False,
         show_lines=False,
-        row_styles=["", f"on {Colors.SURFACE_1}"],
+        row_styles=["", "dim"],
     )
 
     # Index column
@@ -152,7 +152,7 @@ def render_results_table(
         title_align="left",
         subtitle=footer,
         subtitle_align="right" if footer else "left",
-        border_style=Colors.BORDER_SUBTLE,
+        border_style=Colors.BORDER_DEFAULT,
         box=ROUNDED_BOX,
         padding=Spacing.COMPACT,
     )

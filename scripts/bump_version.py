@@ -41,13 +41,10 @@ def write_version(new_version: str) -> None:
 
 
 def bump(current: str, part: str) -> str:
-    parts = current.split(".")
-    if len(parts) != 3:
-        sys.exit(f"ERROR: Expected semver (X.Y.Z), got: {current}")
-    try:
-        major, minor, patch = (int(p) for p in parts)
-    except ValueError:
-        sys.exit(f"ERROR: Expected semver (X.Y.Z), got: {current}")
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[.\-_]?(?:a|alpha|b|beta|rc|dev)\d*)?$", current.strip())
+    if not match:
+        sys.exit(f"ERROR: Expected semver (X.Y.Z[prerelease]), got: {current}")
+    major, minor, patch = (int(g) for g in match.groups())
     if part == "major":
         return f"{major + 1}.0.0"
     elif part == "minor":
@@ -77,16 +74,16 @@ def main() -> None:
 
     print(f"Bumping {part}: {current} → {new_version}")
     write_version(new_version)
-    print(f"  ✓ Updated pyproject.toml")
+    print("  ✓ Updated pyproject.toml")
 
     run(["git", "add", "pyproject.toml"])
     run(["git", "commit", "pyproject.toml", "-m", f"chore: bump version to {new_version}"])
-    print(f"  ✓ Committed")
+    print("  ✓ Committed")
 
     run(["git", "tag", f"v{new_version}"])
     print(f"  ✓ Tagged v{new_version}")
 
-    print(f"\nTo push: git push && git push --tags")
+    print("\nTo push: git push && git push --tags")
 
 
 if __name__ == "__main__":

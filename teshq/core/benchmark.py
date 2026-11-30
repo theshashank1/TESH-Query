@@ -50,6 +50,51 @@ def normalize_sql_string(sql: str) -> str:
     return sql
 
 
+def _normalize_numeric_float(val: float) -> Any:
+    """Convert finite float to int/rounded float, handling NaN and Inf safely."""
+    import math
+
+    if math.isnan(val):
+        return "__nan__"
+    if not math.isfinite(val):
+        return str(val)
+    if val == int(val):
+        return int(val)
+    return round(val, 6)
+
+
+def _normalize_benchmark_value(v: Any) -> Any:
+    """Normalize a value for comparison with numeric tolerance."""
+    from decimal import Decimal
+
+    if v is None:
+        return None
+    if isinstance(v, (Decimal, float)):
+        return _normalize_numeric_float(float(v))
+    if isinstance(v, (dict, list, set)):
+        return str(v)
+    if isinstance(v, str):
+        try:
+            return _normalize_numeric_float(float(v))
+        except (ValueError, OverflowError):
+            return v
+    return v
+
+
+def _values_match(ref_vals: tuple, gen_vals: tuple) -> bool:
+    """Check if reference values are present in generated values (handles superset columns)."""
+    if len(ref_vals) == len(gen_vals):
+        return ref_vals == gen_vals
+    if len(gen_vals) <= len(ref_vals):
+        return False
+    for start in range(len(gen_vals) - len(ref_vals) + 1):
+        if gen_vals[start:start + len(ref_vals)] == ref_vals:
+            return True
+    ref_set = Counter(ref_vals)
+    gen_set = Counter(gen_vals)
+    return all(gen_set[v] >= ref_set[v] for v in ref_set)
+
+
 def compare_execution_results(
     ref_rows: List[Dict[str, Any]],
     gen_rows: List[Dict[str, Any]],
@@ -57,7 +102,7 @@ def compare_execution_results(
 ) -> bool:
     """
     Compare database outputs using industry-standard values-only comparison.
-    
+
     This follows the Spider/BIRD benchmark methodology:
     - Column names are IGNORED (handles aliases like COUNT(*) vs COUNT(*) AS total)
     - Numeric tolerance is applied for float comparisons
@@ -68,71 +113,24 @@ def compare_execution_results(
     if not ref_rows and not gen_rows:
         return True
 
-    def normalize_value(v: Any) -> Any:
-        """Normalize a value for comparison with numeric tolerance."""
-        if v is None:
-            return None
-        if isinstance(v, float):
-            # Round to avoid floating-point precision issues
-            return round(v, 6)
-        if isinstance(v, (dict, list, set)):
-            return str(v)
-        # Try to normalize string-encoded numbers
-        if isinstance(v, str):
-            try:
-                f = float(v)
-                if f == int(f):
-                    return int(f)
-                return round(f, 6)
-            except (ValueError, OverflowError):
-                return v
-        return v
-
-    def row_to_value_tuple(row: Dict[str, Any]) -> tuple:
-        """Extract just the values from a row dict, ignoring column names."""
-        return tuple(normalize_value(v) for v in row.values())
-
-    def values_match(ref_vals: tuple, gen_vals: tuple) -> bool:
-        """Check if reference values are present in generated values (handles superset columns)."""
-        if len(ref_vals) == len(gen_vals):
-            return ref_vals == gen_vals
-        # If generated has more columns, check if ref values are a contiguous subset
-        if len(gen_vals) > len(ref_vals):
-            for start in range(len(gen_vals) - len(ref_vals) + 1):
-                if gen_vals[start:start + len(ref_vals)] == ref_vals:
-                    return True
-            # Also check if the ref values exist scattered in gen values
-            # (model may have reordered or inserted extra columns)
-            ref_set = Counter(ref_vals)
-            gen_set = Counter(gen_vals)
-            return all(gen_set[v] >= ref_set[v] for v in ref_set)
-        return False
-
-    ref_tuples = [row_to_value_tuple(r) for r in ref_rows]
-    gen_tuples = [row_to_value_tuple(g) for g in gen_rows]
+    ref_tuples = [tuple(_normalize_benchmark_value(v) for v in r.values()) for r in ref_rows]
+    gen_tuples = [tuple(_normalize_benchmark_value(v) for v in g.values()) for g in gen_rows]
 
     if order_matters:
-        return all(values_match(r, g) for r, g in zip(ref_tuples, gen_tuples))
-    else:
-        # For unordered comparison, try to find a matching for each ref row
-        if len(ref_tuples[0]) == len(gen_tuples[0]):
-            # Same column count — use efficient bag comparison
-            ref_bag = Counter(ref_tuples)
-            gen_bag = Counter(gen_tuples)
-            return ref_bag == gen_bag
-        else:
-            # Different column counts — use matching approach
-            used = [False] * len(gen_tuples)
-            for ref_t in ref_tuples:
-                found = False
-                for i, gen_t in enumerate(gen_tuples):
-                    if not used[i] and values_match(ref_t, gen_t):
-                        used[i] = True
-                        found = True
-                        break
-                if not found:
-                    return False
-            return True
+        return all(_values_match(r, g) for r, g in zip(ref_tuples, gen_tuples))
+    if len(ref_tuples[0]) == len(gen_tuples[0]):
+        return Counter(ref_tuples) == Counter(gen_tuples)
+
+    used = [False] * len(gen_tuples)
+    for ref_t in ref_tuples:
+        match_idx = next(
+            (i for i, gen_t in enumerate(gen_tuples) if not used[i] and _values_match(ref_t, gen_t)),
+            None,
+        )
+        if match_idx is None:
+            return False
+        used[match_idx] = True
+    return True
 
 
 class BenchmarkRunner:
@@ -165,7 +163,9 @@ class BenchmarkRunner:
 
     def _create_default_questions(self) -> None:
         """Create a default benchmark suite matching the FMCG SQLite database structure."""
-        os.makedirs(os.path.dirname(self.questions_path), exist_ok=True)
+        parent = os.path.dirname(self.questions_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         default_data = [
             {
                 "id": 1,
@@ -200,13 +200,20 @@ class BenchmarkRunner:
             {
                 "id": 6,
                 "question": "List the category names and their corresponding product names.",
-                "reference_sql": "SELECT c.category_name, p.product_name FROM categories c JOIN products p ON c.category_id = p.category_id;",
+                "reference_sql": (
+                    "SELECT c.category_name, p.product_name "
+                    "FROM categories c JOIN products p ON c.category_id = p.category_id;"
+                ),
                 "order_matters": False
             },
             {
                 "id": 7,
                 "question": "Find the total quantity sold for each product. Show product name and total quantity.",
-                "reference_sql": "SELECT p.product_name, SUM(o.quantity) FROM products p JOIN order_items o ON p.product_id = o.product_id GROUP BY p.product_name;",
+                "reference_sql": (
+                    "SELECT p.product_name, SUM(o.quantity) "
+                    "FROM products p JOIN order_items o ON p.product_id = o.product_id "
+                    "GROUP BY p.product_name;"
+                ),
                 "order_matters": False
             }
         ]

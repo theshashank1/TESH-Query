@@ -145,9 +145,10 @@ teshq config --wizard               # Interactive 30-second setup wizard
 teshq config --db                   # Configure database connection interactively
 teshq config --db-url <URL>         # Set database URL directly (Databricks, Delta Lake, Postgres, etc.)
 teshq config --status               # View current configuration dashboard (secrets masked)
-teshq config --gemini               # Configure Google Gemini API key
-teshq config --azure                # Configure Azure OpenAI credentials
-teshq config --local                # Configure local GGUF model path
+teshq config --ai                   # Configure AI provider interactively (Gemini, Azure, Local)
+teshq config --llm-provider google --gemini-api-key <KEY>
+teshq config --llm-provider azure --azure-endpoint <URL> --azure-deployment <NAME> --azure-api-key <KEY>
+teshq config --llm-provider local --local-model-path <PATH>
 teshq config validate               # Run production readiness & connectivity validation
 ```
 

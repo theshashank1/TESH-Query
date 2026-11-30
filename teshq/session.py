@@ -9,6 +9,7 @@ having to reimplement prompt stitching manually.
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -39,6 +40,11 @@ FOLLOW_UP_TRIGGERS = (
     "change",
     "add",
     "remove",
+)
+
+_FOLLOW_UP_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(t) for t in FOLLOW_UP_TRIGGERS) + r")\b",
+    re.IGNORECASE,
 )
 
 
@@ -100,10 +106,13 @@ class TeshChatSession:
         return self.last_turn.prompt if self.last_turn else None
 
     def _build_request_text(self, prompt: str) -> str:
-        """Stitch previous context if the prompt appears to be a follow-up."""
+        """Stitch previous context if the prompt appears to be a follow-up after a successful turn."""
         cleaned = prompt.strip()
-        if self.last_turn and any(
-            cleaned.lower().startswith(trigger) for trigger in FOLLOW_UP_TRIGGERS
+        if (
+            self.last_turn
+            and self.last_turn.success
+            and self.last_sql
+            and _FOLLOW_UP_RE.match(cleaned)
         ):
             return (
                 f"Context from previous query '{self.last_prompt}' "

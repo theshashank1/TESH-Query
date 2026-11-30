@@ -54,14 +54,14 @@ def render_hero_banner(
     Inspired by OpenCode / Antigravity minimal aesthetic.
     """
     banner = Text()
-    banner.append(" ⟡  ", style=f"bold {Colors.PRIMARY_HOVER}")
+    banner.append(" ◆ ", style=f"bold {Colors.PRIMARY_HOVER}")
     banner.append("TESH", style=f"bold {Colors.TEXT_PRIMARY}")
     banner.append("·", style=f"bold {Colors.PRIMARY}")
     banner.append("Query", style=f"bold {Colors.TEXT_PRIMARY}")
-    banner.append(f"  v{version}", style=f"dim {Colors.TEXT_TERTIARY}")
-    banner.append(f"   {Icons.bullet()}   ", style=f"{Colors.TEXT_GHOST}")
-    banner.append("Autonomous Natural Language SQL Engine\n", style=f"{Colors.TEXT_SECONDARY}")
-    banner.append(f"    {subtitle}", style=f"dim {Colors.TEXT_TERTIARY}")
+    banner.append(f"  v{version}", style=Colors.TEXT_MUTED)
+    banner.append(f"   {Icons.bullet()}   ", style=Colors.TEXT_GHOST)
+    banner.append("Natural Language SQL Engine\n", style=Colors.TEXT_TERTIARY)
+    banner.append(f"   {subtitle}", style=Colors.TEXT_MUTED)
 
     return Panel(
         banner,
@@ -137,11 +137,11 @@ def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
 
     console.print()
     console.print(
-        f"  [{Colors.TEXT_TERTIARY}]Ask anything in natural English:[/{Colors.TEXT_TERTIARY}]"
+        f"  [{Colors.TEXT_TERTIARY}]Ask anything in plain English:[/{Colors.TEXT_TERTIARY}]"
     )
     for prompt in prompts:
         console.print(
-            f"    [{Colors.PRIMARY_HOVER}]◇[/{Colors.PRIMARY_HOVER}] "
+            f"    [{Colors.PRIMARY_HOVER}]{Icons.prompt()}[/{Colors.PRIMARY_HOVER}] "
             f"[{Colors.TEXT_SECONDARY}]\"{prompt}\"[/{Colors.TEXT_SECONDARY}]"
         )
     console.print()
@@ -151,7 +151,8 @@ def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
         f"[bold {Colors.PRIMARY}]/tables[/bold {Colors.PRIMARY}] {Icons.separator()} "
         f"[bold {Colors.PRIMARY}]/sql[/bold {Colors.PRIMARY}] {Icons.separator()} "
         f"[bold {Colors.PRIMARY}]/export[/bold {Colors.PRIMARY}] {Icons.separator()} "
-        f"[bold {Colors.PRIMARY}]/clear[/bold {Colors.PRIMARY}]"
+        f"[bold {Colors.PRIMARY}]/clear[/bold {Colors.PRIMARY}] {Icons.separator()} "
+        f"[bold {Colors.PRIMARY}]/exit[/bold {Colors.PRIMARY}]"
         f"[/{Colors.TEXT_MUTED}]"
     )
 

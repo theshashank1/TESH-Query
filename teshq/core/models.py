@@ -37,32 +37,77 @@ class SQLQuery(BaseModel):
     )
 
     def is_read_only(self) -> bool:
-        """Return True if the query is a single SELECT statement (prevents multi-statement bypass)."""
-        statements = []
-        current = []
-        in_single_quote = False
-        in_double_quote = False
+        """Return True if the query is a single read-only SELECT/VALUES statement (prevents multi-statement/CTE bypass)."""
+        if not self.query or not self.query.strip():
+            return False
 
-        for char in self.query:
-            if char == "'" and not in_double_quote:
-                in_single_quote = not in_single_quote
-            elif char == '"' and not in_single_quote:
-                in_double_quote = not in_double_quote
+        import sqlparse
+        from sqlparse import tokens as T
 
-            if char == ';' and not in_single_quote and not in_double_quote:
-                stmt_str = "".join(current).strip()
-                if stmt_str:
-                    statements.append(stmt_str)
-                current = []
-            else:
-                current.append(char)
+        parsed = sqlparse.parse(self.query)
+        active_stmts = []
+        for stmt in parsed:
+            sig = []
+            depth = 0
+            for tok in stmt.flatten():
+                if tok.is_whitespace:
+                    continue
+                if tok.ttype is not None and (tok.ttype in T.Comment or str(tok.ttype).startswith("Token.Comment")):
+                    continue
+                if tok.value == ";":
+                    continue
+                val = tok.value or ""
+                if val == "(":
+                    sig.append((tok, depth))
+                    depth += 1
+                elif val == ")":
+                    depth = max(0, depth - 1)
+                    sig.append((tok, depth))
+                else:
+                    sig.append((tok, depth))
+            if sig:
+                active_stmts.append((stmt, sig))
 
-        # Catch the last statement if it doesn't end with a semicolon
-        last_stmt = "".join(current).strip()
-        if last_stmt:
-            statements.append(last_stmt)
+        if len(active_stmts) != 1:
+            return False
 
-        return len(statements) == 1 and statements[0].upper().startswith("SELECT")
+        stmt, sig = active_stmts[0]
+
+        # Reject mutating/DDL/DML statements anywhere outside literals/comments
+        disallowed = {
+            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE",
+            "MERGE", "UPSERT", "ATTACH", "DETACH", "GRANT", "REVOKE", "EXEC",
+            "EXECUTE", "COPY", "SHUTDOWN", "CALL", "PRAGMA", "VACUUM", "REINDEX",
+        }
+        for tok, _ in sig:
+            if tok.ttype is not None and (tok.ttype in T.Literal or str(tok.ttype).startswith("Token.Literal")):
+                continue
+            val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+            if val_u == "REPLACE" and tok.ttype is T.Keyword.DML:
+                return False
+            if val_u in disallowed and (
+                tok.ttype in (T.Keyword, T.Keyword.DDL, T.Keyword.DML, T.Keyword.CTE)
+                or val_u in {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
+            ):
+                return False
+
+        # Find the main top-level verb (skipping leading WITH CTE bodies)
+        top = [(tok, idx) for idx, (tok, depth) in enumerate(sig) if depth == 0]
+        if not top:
+            return False
+
+        first_u = (getattr(top[0][0], "normalized", None) or top[0][0].value or "").strip().upper()
+        if first_u in ("SELECT", "VALUES"):
+            return True
+        if first_u == "WITH":
+            for tok, depth in sig[1:]:
+                if depth == 0:
+                    val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+                    if val_u in ("SELECT", "VALUES"):
+                        return True
+                    if tok.ttype in (T.Keyword.DML, T.Keyword.DDL):
+                        return False
+        return False
 
 
 # ---------------------------------------------------------------------------

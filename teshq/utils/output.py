@@ -314,14 +314,19 @@ class QueryResult:
         categorical_cols = []
         datetime_cols = []
 
-        for col_name, val in first_row.items():
+        sample_rows = self._normalized_results[:50]
+        for col_name in first_row.keys():
+            val = next(
+                (r.get(col_name) for r in sample_rows if r.get(col_name) is not None),
+                None,
+            )
             col_type = "string"
-            if isinstance(val, (int, float)):
-                col_type = "numeric"
-                numeric_cols.append(col_name)
-            elif isinstance(val, bool):
+            if isinstance(val, bool):
                 col_type = "boolean"
                 categorical_cols.append(col_name)
+            elif isinstance(val, (int, float)):
+                col_type = "numeric"
+                numeric_cols.append(col_name)
             elif val is not None and any(kw in col_name.lower() for kw in ("date", "time", "created_at", "updated_at")):
                 col_type = "datetime"
                 datetime_cols.append(col_name)

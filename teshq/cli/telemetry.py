@@ -8,7 +8,7 @@ anonymous usage tracking.
 import typer
 
 from teshq.telemetry.events import (
-    _LOCAL_LOG,
+    _metrics_file,
     _OPT_OUT_ENV,
     is_telemetry_enabled,
     set_telemetry_enabled,
@@ -69,8 +69,9 @@ def _print_status() -> None:
     info("  • Database URLs or credentials")
     info("  • Personal information")
     info("")
-    if _LOCAL_LOG.exists():
-        info(f"Local telemetry log: {_LOCAL_LOG}")
+    log_path = _metrics_file()
+    if log_path.exists() and log_path.stat().st_size > 0:
+        info(f"Local telemetry log: {log_path}")
     else:
         info("Local telemetry log: (no events recorded yet)")
     info("")

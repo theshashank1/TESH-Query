@@ -19,7 +19,17 @@ def _make_schema_info(tables: dict, explicit_rels=None, dialect="SQLite"):
         pks = cols_and_fks.get("pks", [])
         fks = cols_and_fks.get("fks", [])
         si["tables"][tname] = {
-            "columns": [{"name": c[0], "type": c[1], "nullable": True, "default": None, "is_primary_key": c[0] in pks, "comment": ""} for c in columns],
+            "columns": [
+                {
+                    "name": c[0],
+                    "type": c[1],
+                    "nullable": True,
+                    "default": None,
+                    "is_primary_key": c[0] in pks,
+                    "comment": "",
+                }
+                for c in columns
+            ],
             "primary_keys": pks,
             "foreign_keys": fks,
             "indexes": [],
@@ -38,7 +48,12 @@ class TestSchemaGraphQualified:
             "hr.employees": {
                 "columns": [("emp_id", "INTEGER"), ("emp_name", "VARCHAR(100)"), ("dept_id", "INTEGER")],
                 "pks": ["emp_id"],
-                "fks": [{"constrained_columns": ["dept_id"], "referred_table": "hr.departments", "referred_columns": ["dept_id"], "name": "fk_dept"}],
+                "fks": [{
+                    "constrained_columns": ["dept_id"],
+                    "referred_table": "hr.departments",
+                    "referred_columns": ["dept_id"],
+                    "name": "fk_dept",
+                }],
             },
             "hr.departments": {
                 "columns": [("dept_id", "INTEGER"), ("dept_name", "VARCHAR(100)")],
@@ -57,7 +72,12 @@ class TestSchemaGraphQualified:
             "fin.transactions": {
                 "columns": [("txn_id", "INTEGER"), ("acct_id", "INTEGER"), ("txn_amt", "DECIMAL(10,2)"), ("txn_dt", "DATE")],
                 "pks": ["txn_id"],
-                "fks": [{"constrained_columns": ["acct_id"], "referred_table": "fin.accounts", "referred_columns": ["acct_id"], "name": "fk_acct"}],
+                "fks": [{
+                    "constrained_columns": ["acct_id"],
+                    "referred_table": "fin.accounts",
+                    "referred_columns": ["acct_id"],
+                    "name": "fk_acct",
+                }],
             },
             "fin.accounts": {
                 "columns": [("acct_id", "INTEGER"), ("acct_name", "VARCHAR(100)"), ("acct_bal", "DECIMAL(10,2)")],
@@ -124,7 +144,12 @@ class TestSchemaGraphDynamicCompression:
                     ("channel", "VARCHAR(20)"),
                 ],
                 "pks": ["ticket_id"],
-                "fks": [{"constrained_columns": ["assignee_id"], "referred_table": "agents", "referred_columns": ["agent_id"], "name": "fk_agent"}],
+                "fks": [{
+                    "constrained_columns": ["assignee_id"],
+                    "referred_table": "agents",
+                    "referred_columns": ["agent_id"],
+                    "name": "fk_agent",
+                }],
             },
             "agents": {
                 "columns": [
@@ -202,7 +227,11 @@ class TestSchemaGraphDynamicCompression:
             "hr.employees": {
                 "columns": [("emp_id", "INTEGER"), ("dept_id", "INTEGER")],
                 "pks": ["emp_id"],
-                "fks": [{"constrained_columns": ["dept_id"], "referred_table": "hr.departments", "referred_columns": ["dept_id"]}],
+                "fks": [{
+                    "constrained_columns": ["dept_id"],
+                    "referred_table": "hr.departments",
+                    "referred_columns": ["dept_id"],
+                }],
             },
             "hr.departments": {
                 "columns": [("dept_id", "INTEGER"), ("dept_name", "VARCHAR(100)")],

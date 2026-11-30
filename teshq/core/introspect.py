@@ -62,12 +62,20 @@ def introspect_db(
         raise ValueError("Database URL not provided and get_db_url() did not return one.")
 
     # Detect dialect for downstream consumers
-    from teshq.core.dialect import detect_dialect
+    from sqlalchemy.engine import make_url as _make_url
+    from teshq.core.connectors import SQLiteConnector, UnifiedDatabaseConnector
+    from teshq.core.dialect import SQLDialect, detect_dialect
+
     dialect = detect_dialect(db_url)
+    if dialect == SQLDialect.SQLITE:
+        db_url = SQLiteConnector().normalize_url(db_url)
+        sqlite_path = _make_url(db_url).database or ""
+        is_memory = sqlite_path in ("", ":memory:") or "mode=memory" in db_url.lower()
+        if not is_memory and not os.path.exists(sqlite_path):
+            raise FileNotFoundError(f"SQLite database file not found: {sqlite_path}")
 
     # Connect using the unified connector system for optimized pool/timeout handling.
     # Falls back to raw create_engine for databases not in the connector registry.
-    from teshq.core.connectors import UnifiedDatabaseConnector
     try:
         engine = UnifiedDatabaseConnector.create_engine(db_url, {"echo": False})
     except (ValueError, ImportError):
@@ -97,7 +105,14 @@ def introspect_db(
             pass
         raise ConnectionError(f"Failed to connect to database or reflect metadata: {e}") from e
 
-    inspector = inspect(engine)
+    try:
+        inspector = inspect(engine)
+    except Exception:
+        try:
+            engine.dispose()
+        except Exception:
+            pass
+        raise
 
     # Store schema info in structured format
     schema_info: Dict[str, Any] = {
@@ -111,23 +126,38 @@ def introspect_db(
     # Instead of a hardcoded whitelist, dynamically detect multi-schema databases
     # by asking the inspector — this works for PostgreSQL, MSSQL, Oracle, BigQuery,
     # Snowflake, Redshift, CockroachDB, and any future multi-schema database.
-    _SKIP_SCHEMAS = {"information_schema", "pg_catalog", "pg_toast", "sys", "INFORMATION_SCHEMA"}
+    _SKIP_SCHEMAS = {
+        "information_schema",
+        "pg_catalog",
+        "pg_toast",
+        "sys",
+        "INFORMATION_SCHEMA",
+        "mysql",
+        "performance_schema",
+        "ndbinfo",
+    }
+    try:
+        default_schema = inspector.default_schema_name
+    except Exception:
+        default_schema = None
+
     schemas_to_introspect: List[Optional[str]] = [schema_name]
 
     if schema_name is None:
-        try:
-            available_schemas = inspector.get_schema_names()
-            # Filter out system schemas
-            user_schemas = [s for s in available_schemas if s not in _SKIP_SCHEMAS]
-            if len(user_schemas) > 1:
-                # Multiple user schemas detected — introspect all of them
-                schemas_to_introspect = user_schemas  # type: ignore[assignment]
-        except Exception:
-            # Fallback: just use default schema (None)
-            pass
-
-    # Determine the default schema for the database
-    default_schema = inspector.default_schema_name
+        if dialect == SQLDialect.MYSQL and default_schema:
+            # In MySQL/MariaDB, schemas map 1:1 to databases; stay scoped to the target DB
+            schemas_to_introspect = [default_schema]
+        else:
+            try:
+                available_schemas = inspector.get_schema_names()
+                # Filter out system schemas
+                user_schemas = [s for s in available_schemas if s not in _SKIP_SCHEMAS]
+                if len(user_schemas) > 1:
+                    # Multiple user schemas detected — introspect all of them
+                    schemas_to_introspect = user_schemas  # type: ignore[assignment]
+            except Exception:
+                # Fallback: just use default schema (None)
+                pass
 
     # Get all tables and views across schemas
     all_tables: List[str] = []
@@ -280,42 +310,51 @@ def introspect_db(
     if detect_relationships:
         detect_implicit_relationships(schema_info, all_tables, primary_keys_registry)
 
-    # Third pass: collect statistics and sample data
-    with engine.connect() as connection:
-        collect_stats_and_samples(
-            connection,
-            metadata,
-            all_tables,
-            schema_info,
-            include_sample_data,
-            sample_size,
-        )
-
-    # Generate table descriptions
-    generate_table_descriptions(schema_info, include_indexes)
-
-    # Generate overall data model summary
-    schema_info["data_model_summary"] = generate_data_model_summary(all_tables, schema_info)
-
-    ensure_teshq_dir()
-    # Save to the shared schema dir (backward compat default files)
-    save_schema_to_files(schema_info, str(SCHEMA_DIR), "schema.json", "schema.txt", mode=schema_mode)
-    # Also save to a per-database sub-directory for multi-DB support
-    if db_url:
-        from teshq.config.paths import get_db_schema_path
-        db_schema_path = get_db_schema_path(db_url)
-        save_schema_to_files(
-            schema_info,
-            str(db_schema_path.parent),
-            "schema.json",
-            "schema.txt",
-            mode=schema_mode,
-        )
-
     try:
-        engine.dispose()
-    except Exception:
-        pass
+        # Third pass: collect statistics and sample data
+        with engine.connect() as connection:
+            collect_stats_and_samples(
+                connection,
+                metadata,
+                all_tables,
+                schema_info,
+                include_sample_data,
+                sample_size,
+            )
+
+        # Generate table descriptions
+        generate_table_descriptions(schema_info, include_indexes)
+
+        # Generate overall data model summary
+        schema_info["data_model_summary"] = generate_data_model_summary(all_tables, schema_info)
+
+        ensure_teshq_dir()
+        configured_url = get_db_url()
+        norm_configured = (
+            SQLiteConnector().normalize_url(configured_url)
+            if configured_url and detect_dialect(configured_url) == SQLDialect.SQLITE
+            else configured_url
+        )
+        # Update shared SCHEMA_DIR only when introspecting the configured default DB
+        # (or when no configured default DB exists), preserving multi-DB isolation.
+        if not norm_configured or db_url == norm_configured:
+            save_schema_to_files(schema_info, str(SCHEMA_DIR), "schema.json", "schema.txt", mode=schema_mode)
+        # Always save to the per-database sub-directory for multi-DB support
+        if db_url:
+            from teshq.config.paths import get_db_schema_path
+            db_schema_path = get_db_schema_path(db_url)
+            save_schema_to_files(
+                schema_info,
+                str(db_schema_path.parent),
+                "schema.json",
+                "schema.txt",
+                mode=schema_mode,
+            )
+    finally:
+        try:
+            engine.dispose()
+        except Exception:
+            pass
 
     return schema_info
 
@@ -351,18 +390,22 @@ def detect_implicit_relationships(
             for other_table in all_tables:
                 if not primary_keys_registry.get(other_table):  # Skip if target table has no PK
                     continue
+                if other_table == table_name and col_name in primary_keys_registry[other_table]:
+                    continue
 
-                # Basic singular/plural matching (case-insensitive for robustness)
-                # (e.g., user_id -> users table, or users_id -> user table)
-                singular_other_table = other_table[:-1] if other_table.lower().endswith("s") else other_table
+                # Strip schema/catalog prefix so schema.users matches user_id
+                _, base_other_table = _split_qualified(other_table)
+                singular_other_table = (
+                    base_other_table[:-1] if base_other_table.lower().endswith("s") else base_other_table
+                )
                 plural_potential_root = potential_table_root + "s"
 
                 match = False
-                if potential_table_root.lower() == other_table.lower():
+                if potential_table_root.lower() == base_other_table.lower():
                     match = True
                 elif potential_table_root.lower() == singular_other_table.lower():
                     match = True
-                elif plural_potential_root.lower() == other_table.lower():
+                elif plural_potential_root.lower() == base_other_table.lower():
                     match = True
 
                 if match:
@@ -386,6 +429,14 @@ def detect_implicit_relationships(
                             }
                         )
                         break  # Found a potential match for this col_name, move to next col_name
+
+
+def _safe_rollback(connection: Any) -> None:
+    """Roll back failed queries safely so Postgres-style connections stay usable."""
+    try:
+        connection.rollback()
+    except Exception:
+        pass
 
 
 def collect_stats_and_samples(
@@ -416,6 +467,7 @@ def collect_stats_and_samples(
                 tbl_schema, tbl_raw = _split_qualified(table_name)
                 table_obj = Table(tbl_raw, metadata, autoload_with=connection, schema=tbl_schema)
             except Exception:
+                _safe_rollback(connection)
                 table_obj = None
 
         current_table_info = schema_info["tables"].get(table_name, {})
@@ -425,10 +477,13 @@ def collect_stats_and_samples(
         if table_obj is None:
             # Fallback for views or dialects where Table autoload fails: query row count directly
             try:
-                res = connection.execute(text(f"SELECT COUNT(*) FROM {table_name}"))
+                preparer = connection.dialect.identifier_preparer
+                quoted_table = ".".join(preparer.quote(part) for part in table_name.split("."))
+                res = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table}"))
                 cnt = res.scalar()
                 current_table_info["row_count"] = cnt if cnt is not None else 0
             except Exception:
+                _safe_rollback(connection)
                 current_table_info["row_count"] = "Unknown"
             continue
 
@@ -439,6 +494,7 @@ def collect_stats_and_samples(
             row_count_val = result.scalar_one_or_none()
             current_table_info["row_count"] = row_count_val if row_count_val is not None else 0
         except Exception as e:
+            _safe_rollback(connection)
             logger.warning(f"Error getting row count for {table_name}: {e}")
             current_table_info["row_count"] = "Unknown"  # Keep as string if error
 
@@ -470,6 +526,7 @@ def collect_stats_and_samples(
                     sample_rows.append(sample_row)
                 current_table_info["sample_data"] = sample_rows
             except Exception as e:
+                _safe_rollback(connection)
                 logger.warning(f"Error getting sample data for {table_name}: {e}")
                 current_table_info["sample_data"] = []  # Default to empty list on error
 
@@ -641,9 +698,9 @@ def format_schema_outputs(schema_info: Dict[str, Any], pretty_json: bool = True)
         Dictionary with json_output and text_output strings
     """
     if pretty_json:
-        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False)
+        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False, default=str)
     else:
-        json_output = json.dumps(schema_info, ensure_ascii=False)
+        json_output = json.dumps(schema_info, ensure_ascii=False, default=str)
 
     text_lines = []
     # Add header
@@ -758,15 +815,14 @@ def save_schema_to_files(
         Tuple of (json_file_path, minimal_text_file_path)
     """
     # Ensure output directory exists
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
 
     json_path = os.path.join(output_dir, json_filename)
     text_path = os.path.join(output_dir, text_filename)
 
     # Always write the structured JSON (used for programmatic access)
     try:
-        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False)
+        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False, default=str)
         temp_json = f"{json_path}.tmp.{os.getpid()}"
         with open(temp_json, "w", encoding="utf-8") as f:
             f.write(json_output)

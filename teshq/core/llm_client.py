@@ -14,6 +14,7 @@ from teshq.core.sql_gen import SQLGenerator
 from teshq.core.inference import InferenceRuntime, InferenceConfig
 from teshq.core.grammar import get_sql_grammar
 from teshq.core.dialect import SQLDialect, detect_dialect, get_dialect_display_name, get_dialect_rules
+from teshq.core.schema_graph import split_schema_cols
 from teshq.utils.logging import logger
 
 
@@ -71,6 +72,7 @@ class CloudLLMClient(LLMClient):
 
 # _detect_dialect and _dialect_hints are now centralized in teshq.core.dialect
 
+
 def format_date_difference(dialect: SQLDialect, expr1: str, expr2: str) -> str:
     """Format dialect-appropriate expression for difference in days between two date/time expressions (expr2 - expr1)."""
     if dialect == SQLDialect.SQLITE:
@@ -86,28 +88,6 @@ def format_date_difference(dialect: SQLDialect, expr1: str, expr2: str) -> str:
     return f"DATEDIFF({expr2}, {expr1})"
 
 
-def split_schema_cols(cols_str: str) -> List[str]:
-    """Parse column definitions from schema string, respecting nested parentheses for types like DECIMAL(10, 2)."""
-    cols = []
-    current = []
-    depth = 0
-    for char in cols_str:
-        if char == '(':
-            depth += 1
-            current.append(char)
-        elif char == ')':
-            depth -= 1
-            current.append(char)
-        elif char == ',' and depth == 0:
-            cols.append(''.join(current).strip())
-            current = []
-        else:
-            current.append(char)
-    if current:
-        cols.append(''.join(current).strip())
-    return [c for c in cols if c]
-
-
 class LocalLLMClient(LLMClient):
     """
     Runs in-process LLM inference using llama-cpp-python.
@@ -117,8 +97,6 @@ class LocalLLMClient(LLMClient):
         self._runtime = runtime
         self._config = config
         self._grammar = get_sql_grammar()
-        if self._grammar is None:
-            raise RuntimeError("Local LLM inference requires llama-cpp-python, but it is not installed or could not be loaded. Run: pip install teshq[local]")
         self._prompt_tokens = 0
         self._completion_tokens = 0
         self._dialect = detect_dialect(db_url)
@@ -165,9 +143,17 @@ class LocalLLMClient(LLMClient):
         }
 
         # Identify leading subject entity (e.g. "Identify customers..." -> customers)
-        subject_match = re.match(r"(?:identify|find|list|show|get|display|select)\s+(?:all\s+)?([a-zA-Z_]+)", clean_query)
+        subject_match = re.match(
+            r"(?:identify|find|list|show|get|display|select)\s+(?:all\s+)?([a-zA-Z_]+)",
+            clean_query,
+        )
         subject_word = subject_match.group(1) if subject_match else ""
-        subject_sing = subject_word[:-3] + "y" if subject_word.endswith("ies") and len(subject_word) > 3 else (subject_word[:-1] if subject_word.endswith("s") and len(subject_word) > 3 and not subject_word.endswith("ss") else subject_word)
+        if subject_word.endswith("ies") and len(subject_word) > 3:
+            subject_sing = subject_word[:-3] + "y"
+        elif subject_word.endswith("s") and len(subject_word) > 3 and not subject_word.endswith("ss"):
+            subject_sing = subject_word[:-1]
+        else:
+            subject_sing = subject_word
 
         table_scores: Dict[str, int] = {}
         for t_name, cols in schema_tables.items():
@@ -200,7 +186,11 @@ class LocalLLMClient(LLMClient):
                 table_scores[t_name] = score
 
         # Handle numeric entity IDs like 'region 1', 'customer 5', 'account 101'
-        TIME_AND_METRIC_WORDS = {"than", "more", "less", "gap", "difference", "day", "days", "month", "months", "year", "years", "top", "first", "second", "last", "limit", "within", "over", "under", "between"}
+        TIME_AND_METRIC_WORDS = {
+            "than", "more", "less", "gap", "difference", "day", "days",
+            "month", "months", "year", "years", "top", "first", "second",
+            "last", "limit", "within", "over", "under", "between",
+        }
         id_filter_entities = set()
         id_matches = re.findall(r"\b([a-zA-Z_]+)\s+(\d+)\b", query_lower)
         for entity, num_val in id_matches:
@@ -209,7 +199,12 @@ class LocalLLMClient(LLMClient):
             candidate_cols = [f"{entity}_id", f"{entity}_no", f"{entity}_code", f"{entity}_num", f"{entity}_key"]
             found = False
             for t_name, cols in schema_tables.items():
-                t_sing = t_name[:-3] + "y" if t_name.endswith("ies") and len(t_name) > 3 else (t_name[:-1] if t_name.endswith("s") and len(t_name) > 3 else t_name)
+                if t_name.endswith("ies") and len(t_name) > 3:
+                    t_sing = t_name[:-3] + "y"
+                elif t_name.endswith("s") and len(t_name) > 3:
+                    t_sing = t_name[:-1]
+                else:
+                    t_sing = t_name
                 cand_set = list(candidate_cols)
                 if entity == t_name.lower() or entity == t_sing.lower():
                     cand_set.append("id")
@@ -237,9 +232,15 @@ class LocalLLMClient(LLMClient):
             for t, sc in sorted_tables[1:]:
                 # For schema-qualified names, use the base name for matching
                 t_base = t.split(".")[-1] if "." in t else t
-                # If secondary table was only matched as an ID entity (e.g. 'region 1') and primary table already has the FK
-                t_sing = t_base[:-3] + "y" if t_base.endswith("ies") and len(t_base) > 3 else (t_base[:-1] if t_base.endswith("s") and len(t_base) > 3 else t_base)
-                if t_sing in id_filter_entities and any(f"{t_sing}_id" in c or f"{t_sing}_no" in c for c in schema_tables[primary_table]):
+                # Skip secondary table if it only matched an ID entity already on primary FK
+                if t_base.endswith("ies") and len(t_base) > 3:
+                    t_sing = t_base[:-3] + "y"
+                elif t_base.endswith("s") and len(t_base) > 3:
+                    t_sing = t_base[:-1]
+                else:
+                    t_sing = t_base
+                has_fk_id = any(f"{t_sing}_id" in c or f"{t_sing}_no" in c for c in schema_tables[primary_table])
+                if t_sing in id_filter_entities and has_fk_id:
                     has_explicit_col = False
                     for c in schema_tables[t]:
                         c_name = c.split()[0]
@@ -262,7 +263,12 @@ class LocalLLMClient(LLMClient):
                             needs_secondary = True
                             break
                         c_words = c_name.split("_")
-                        new_words = [w for w in c_words if len(w) > 2 and w in query_words and w not in GENERIC_COLUMN_WORDS and w not in primary_col_words]
+                        new_words = [
+                            w for w in c_words
+                            if len(w) > 2 and w in query_words
+                            and w not in GENERIC_COLUMN_WORDS
+                            and w not in primary_col_words
+                        ]
                         if new_words and sc >= 15:
                             needs_secondary = True
                             break
@@ -286,9 +292,10 @@ class LocalLLMClient(LLMClient):
                 return candidates[0][1], candidates[0][2]
             return None
 
-        # Check for date gap / difference conditions, e.g. "gap of more than 90 days", "difference of > 90 days"
+        # Check for date gap / difference conditions, e.g. "gap of more than 90 days"
         gap_match = re.search(
-            r"(?:(?:gap|difference|interval)\s+(?:of\s+)?(?:more\s+than|>|greater\s+than|at\s+least)\s*(\d+)\s*days?)|(?:(?:more\s+than|>|greater\s+than)\s*(\d+)\s*days?\s+(?:apart|between|gap|difference))",
+            r"(?:(?:gap|difference|interval)\s+(?:of\s+)?(?:more\s+than|>|greater\s+than|at\s+least)\s*(\d+)\s*days?)"
+            r"|(?:(?:more\s+than|>|greater\s+than)\s*(\d+)\s*days?\s+(?:apart|between|gap|difference))",
             query_lower,
         )
         if gap_match:
@@ -305,7 +312,10 @@ class LocalLLMClient(LLMClient):
 
         # Aggregations: use word boundary check so 'count' does not match 'account' or 'discount'
         duration_phrases = ["number of days", "number of months", "number of years", "number of hours", "number of weeks"]
-        has_count_phrase = bool(re.search(r"\b(?:how\s+many|count|number\s+of)\b", query_lower)) and not any(p in query_lower for p in duration_phrases)
+        has_count_phrase = (
+            bool(re.search(r"\b(?:how\s+many|count|number\s+of)\b", query_lower))
+            and not any(p in query_lower for p in duration_phrases)
+        )
         if has_count_phrase:
             aggregations.append("COUNT(*)")
 
@@ -326,7 +336,10 @@ class LocalLLMClient(LLMClient):
                 return f"{func}({c_name})"
             return f"{func}({t_name}.{c_name})"
 
-        metric_match = re.search(r"(?:total|sum\s+of|average\s+of|avg\s+of|mean\s+of|max\s+of|highest\s+of|min\s+of|lowest\s+of)\s+([a-zA-Z_]+)", clean_query)
+        metric_match = re.search(
+            r"(?:total|sum\s+of|average\s+of|avg\s+of|mean\s+of|max\s+of|highest\s+of|min\s+of|lowest\s+of)\s+([a-zA-Z_]+)",
+            clean_query,
+        )
         found_agg = False
         if metric_match:
             m_word = metric_match.group(1)
@@ -366,15 +379,20 @@ class LocalLLMClient(LLMClient):
                     is_numeric = any(nt in c_type_str for nt in _NUMERIC_TYPE_PATTERNS)
                     if is_numeric:
                         # Prefer columns whose name tokens overlap with query words
-                        if c_name in query_words or any(w in c_name.split("_") for w in query_words if len(w) > 2 and w not in GENERIC_COLUMN_WORDS):
+                        c_tokens = c_name.split("_")
+                        has_tok = any(w in c_tokens for w in query_words if len(w) > 2 and w not in GENERIC_COLUMN_WORDS)
+                        if c_name in query_words or has_tok:
                             aggregations.append(format_agg(agg_op, t_name, c_name))
                             break
                 if aggregations:
                     break
-            # Fallback: if no type-based match, try name-based heuristic for schemas
-            # that don't include type info in descriptors (e.g. compressed schema with stripped types)
+            # Fallback: if no type-based match, try name-based heuristic for stripped schemas
             if not aggregations:
-                numeric_name_hints = ["amount", "total", "price", "cost", "quantity", "qty", "sales", "revenue", "balance", "fee", "val", "value", "rate", "weight", "volume", "hours", "salary"]
+                numeric_name_hints = [
+                    "amount", "total", "price", "cost", "quantity", "qty",
+                    "sales", "revenue", "balance", "fee", "val", "value",
+                    "rate", "weight", "volume", "hours", "salary",
+                ]
                 for t_name in tables:
                     for c in schema_tables[t_name]:
                         c_name = c.split()[0]
@@ -382,7 +400,12 @@ class LocalLLMClient(LLMClient):
                             continue
                         c_lower = c_name.lower()
                         if any(h in c_lower for h in numeric_name_hints):
-                            if c_name in query_words or any(w in c_name.split("_") for w in query_words if len(w) > 2 and w not in GENERIC_COLUMN_WORDS):
+                            c_tokens = c_name.split("_")
+                            has_tok = any(
+                                w in c_tokens for w in query_words
+                                if len(w) > 2 and w not in GENERIC_COLUMN_WORDS
+                            )
+                            if c_name in query_words or has_tok:
                                 aggregations.append(format_agg(agg_op, t_name, c_name))
                                 break
                     if aggregations:
@@ -458,21 +481,39 @@ class LocalLLMClient(LLMClient):
             f"You are a strict text-to-SQL assistant targeting a {dialect_str} database. "
             "CRITICAL RULES:\n"
             f"1. Generate ONLY a valid {dialect_str} SQL statement.\n"
-            "2. Use ONLY the exact table and column names provided in the schema below. Do NOT invent or guess column names.\n"
-            f"3. Do not use syntax or functions from other database engines. Use only {dialect_str}-compatible syntax.\n"
+            "2. Use ONLY the exact table and column names provided in the schema below. "
+            "Do NOT invent or guess column names.\n"
+            f"3. Do not use syntax or functions from other database engines. "
+            f"Use only {dialect_str}-compatible syntax.\n"
             "4. Do not include markdown formatting or explanations.\n"
             "5. Select ONLY the columns the user explicitly asked for. Do not add unrequested ID columns.\n"
-            "   EXCEPTION: When the user asks to 'show all', 'list all', or 'display all' from a table without specifying particular columns, include ALL columns from the primary table. NEVER emit SELECT * — always list explicit column names (e.g. SELECT region_id, region_name FROM regions).\n"
-            "6. When using aggregate functions (SUM, COUNT, AVG, MIN, MAX), ALWAYS enclose the argument in parentheses, for example: SUM(column_name) or COUNT(column_name). NEVER write a function name without parentheses (e.g. NEVER write SUM column).\n"
-            "7. When the user asks to show or rank items by a metric (e.g. 'by price (mrp)'), include BOTH the item name and the metric column in the SELECT clause.\n"
-            "8. Only JOIN tables that are strictly necessary to answer the query. If all requested columns and filter conditions exist in a single table, do NOT join other tables.\n"
-            "9. When an entity is specified with a number/digit (e.g. 'region 1', 'customer 5'), filter on that entity's integer ID column (e.g. region_id = 1). NEVER apply an entity ID filter to numbers representing durations, days, limits, or thresholds (e.g. '90 days' is a duration, NOT an entity ID).\n"
+            "   EXCEPTION: When the user asks to 'show all', 'list all', or 'display all' from a table "
+            "without specifying particular columns, include ALL columns from the primary table. "
+            "NEVER emit SELECT * — always list explicit column names (e.g. SELECT region_id, region_name FROM regions).\n"
+            "6. When using aggregate functions (SUM, COUNT, AVG, MIN, MAX), ALWAYS enclose the argument "
+            "in parentheses, for example: SUM(column_name) or COUNT(column_name). "
+            "NEVER write a function name without parentheses (e.g. NEVER write SUM column).\n"
+            "7. When the user asks to show or rank items by a metric (e.g. 'by price (mrp)'), "
+            "include BOTH the item name and the metric column in the SELECT clause.\n"
+            "8. Only JOIN tables that are strictly necessary to answer the query. "
+            "If all requested columns and filter conditions exist in a single table, do NOT join other tables.\n"
+            "9. When an entity is specified with a number/digit (e.g. 'region 1', 'customer 5'), "
+            "filter on that entity's integer ID column (e.g. region_id = 1). "
+            "NEVER apply an entity ID filter to numbers representing durations, days, limits, or thresholds "
+            "(e.g. '90 days' is a duration, NOT an entity ID).\n"
             "10. Do NOT add LIMIT unless the user explicitly requested a limit, top N, or first N rows.\n"
             "11. Embed literal values directly in the SQL. Do NOT use :param_name bind parameters.\n"
             "12. When JOINing tables, use ONLY the FK→ relationships shown in the schema.\n"
-            "13. If you give a table an alias in FROM or JOIN (e.g., order_items oi), use that alias for all its columns (e.g., oi.quantity). NEVER use the full table name once an alias is defined.\n"
-            "14. If you JOIN the same table more than once, give each instance a unique alias (e.g., orders o1, orders o2 or orders1, orders2). If the query plan references orders1 and orders2, alias them accordingly (e.g., FROM orders orders1 JOIN orders orders2 ON ...).\n"
-            "15. If you select a column from a table (e.g. alias.column or table.column), that table MUST be included in the FROM or JOIN clause. NEVER select a column from a table that is not joined in FROM."
+            "13. If you give a table an alias in FROM or JOIN (e.g., order_items oi), "
+            "use that alias for all its columns (e.g., oi.quantity). "
+            "NEVER use the full table name once an alias is defined.\n"
+            "14. If you JOIN the same table more than once, give each instance a unique alias "
+            "(e.g., orders o1, orders o2 or orders1, orders2). "
+            "If the query plan references orders1 and orders2, alias them accordingly "
+            "(e.g., FROM orders orders1 JOIN orders orders2 ON ...).\n"
+            "15. If you select a column from a table (e.g. alias.column or table.column), "
+            "that table MUST be included in the FROM or JOIN clause. "
+            "NEVER select a column from a table that is not joined in FROM."
         )
         if rules:
             system_prompt += f"\n16. Follow these {dialect_str} rules precisely:\n{rules}"
@@ -536,12 +577,23 @@ class LocalLLMClient(LLMClient):
         cleaned_query = res.text.strip()
         if cleaned_query.startswith("```"):
             lines = cleaned_query.splitlines()
-            if lines[0].startswith("```sql") or lines[0].startswith("```"):
-                cleaned_query = "\n".join(lines[1:-1]).strip()
+            if lines and lines[0].startswith("```"):
+                end_idx = (
+                    len(lines) - 1
+                    if len(lines) > 1 and lines[-1].strip().startswith("```")
+                    else len(lines)
+                )
+                cleaned_query = "\n".join(lines[1:end_idx]).strip()
 
-        # Clean up any missing parentheses around aggregate functions (e.g. SUM col -> SUM(col))
+        # Clean up missing parentheses around aggregate functions (e.g. SUM col -> SUM(col)),
+        # while guarding SQL keywords so `SELECT count FROM t` is not rewritten to `COUNT(FROM)`.
+        _non_arg_kw = (
+            "FROM|AS|WHERE|GROUP|ORDER|HAVING|LIMIT|OFFSET|FETCH|JOIN|INNER|OUTER|"
+            "LEFT|RIGHT|FULL|CROSS|ON|AND|OR|CASE|WHEN|THEN|ELSE|END|BY|IN|IS|NULL|"
+            "DESC|ASC|UNION|SELECT|INTO|OVER|DISTINCT|FROM"
+        )
         cleaned_query = re.sub(
-            r"\b(SUM|COUNT|AVG|MIN|MAX)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?|\*)",
+            rf"\b(SUM|COUNT|AVG|MIN|MAX)\s+(?!(?:{_non_arg_kw})\b)([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?|\*)",
             r"\1(\2)",
             cleaned_query,
             flags=re.IGNORECASE,
@@ -549,12 +601,16 @@ class LocalLLMClient(LLMClient):
 
         # Fix table-name vs alias conflicts if a table is aliased in FROM/JOIN
         alias_counts: Dict[str, List[str]] = {}
-        for m in re.finditer(r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b", cleaned_query, re.IGNORECASE):
+        alias_pat = r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b"
+        _clause_kw = {
+            "ON", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
+            "CROSS", "NATURAL", "GROUP", "ORDER", "LIMIT", "SET", "USING", "AND",
+        }
+        for m in re.finditer(alias_pat, cleaned_query, re.IGNORECASE):
             tbl = m.group(1)
             alias = m.group(2)
-            if alias.upper() not in {"ON", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "GROUP", "ORDER", "LIMIT", "SET", "USING", "AND"}:
-                if tbl.lower() != alias.lower():
-                    alias_counts.setdefault(tbl, []).append(alias)
+            if alias.upper() not in _clause_kw and tbl.lower() != alias.lower():
+                alias_counts.setdefault(tbl, []).append(alias)
         for tbl, aliases in alias_counts.items():
             if len(aliases) == 1:
                 # Unique alias: replace tbl.col with alias.col
@@ -576,18 +632,43 @@ class LocalLLMClient(LLMClient):
             elif "→" in line:
                 cur_schema_joins.append(line)
 
+        cur_schema_tables_ci: Dict[str, List[str]] = {k.lower(): v for k, v in cur_schema_tables.items()}
+
         cols_referenced = re.findall(r"\b(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\b", cleaned_query)
-        SQL_KEYWORDS = {"SELECT", "FROM", "JOIN", "AS", "ON", "WHERE", "AND", "OR", "CAST", "INTEGER", "DATE", "GROUP", "BY", "ORDER", "LIMIT", "DESC", "ASC", "HAVING", "CASE", "WHEN", "THEN", "ELSE", "END", "NULL", "NOT", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "EXISTS", "UNION", "ALL", "DISTINCT", "SUM", "COUNT", "AVG", "MIN", "MAX"}
+        SQL_KEYWORDS = {
+            "SELECT", "FROM", "JOIN", "AS", "ON", "WHERE", "AND", "OR", "CAST",
+            "INTEGER", "DATE", "GROUP", "BY", "ORDER", "LIMIT", "DESC", "ASC",
+            "HAVING", "CASE", "WHEN", "THEN", "ELSE", "END", "NULL", "NOT", "IS",
+            "IN", "BETWEEN", "LIKE", "ILIKE", "EXISTS", "UNION", "ALL", "DISTINCT",
+            "SUM", "COUNT", "AVG", "MIN", "MAX",
+        }
 
         missing_col_tables: Dict[Tuple[str, str], str] = {}
         for prefix, col in cols_referenced:
             if col.upper() in SQL_KEYWORDS:
                 continue
-            in_joined = any(any(c.split()[0].lower() == col.lower() for c in cur_schema_tables.get(t, [])) for t in from_join_tables)
+            in_joined = any(
+                any(c.split()[0].lower() == col.lower() for c in cur_schema_tables_ci.get(t, []))
+                for t in from_join_tables
+            )
             if not in_joined:
                 for t_name, t_cols in cur_schema_tables.items():
                     if any(c.split()[0].lower() == col.lower() for c in t_cols):
                         missing_col_tables[(prefix, col)] = t_name
+
+        def _insert_join_clause(sql_str: str, clause: str) -> str:
+            where_match = re.search(r"\bWHERE\b", sql_str, re.IGNORECASE)
+            if where_match:
+                pos = where_match.start()
+                return sql_str[:pos] + clause + "\n" + sql_str[pos:]
+            insert_pos = len(sql_str)
+            for pat in (r"\bGROUP\s+BY\b", r"\bORDER\s+BY\b", r"\bLIMIT\b", r";"):
+                kw_match = re.search(pat, sql_str, re.IGNORECASE)
+                if kw_match and kw_match.start() < insert_pos:
+                    insert_pos = kw_match.start()
+            if insert_pos < len(sql_str):
+                return sql_str[:insert_pos] + clause + "\n" + sql_str[insert_pos:]
+            return sql_str + "\n" + clause
 
         for (prefix, col), missing_table in missing_col_tables.items():
             if missing_table.lower() not in from_join_tables:
@@ -606,54 +687,41 @@ class LocalLLMClient(LLMClient):
 
                     if t_left == missing_table.lower() and t_right in from_join_tables:
                         target_alias = t_right
-                        m_alias = re.search(rf"\b(?:FROM|JOIN)\s+{re.escape(t_right)}(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b", cleaned_query, re.I)
+                        alias_re = rf"\b(?:FROM|JOIN)\s+{re.escape(t_right)}(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b"
+                        m_alias = re.search(alias_re, cleaned_query, re.I)
                         if m_alias and m_alias.group(1).upper() not in SQL_KEYWORDS:
                             target_alias = m_alias.group(1)
                         join_clause = f"JOIN {missing_table} ON {missing_table}.{c_left} = {target_alias}.{c_right}"
-                        where_pos = cleaned_query.upper().find("WHERE")
-                        if where_pos != -1:
-                            cleaned_query = cleaned_query[:where_pos] + join_clause + "\n" + cleaned_query[where_pos:]
-                        else:
-                            insert_pos = len(cleaned_query)
-                            for kw in ("GROUP BY", "ORDER BY", "LIMIT", ";"):
-                                pos = cleaned_query.upper().find(kw)
-                                if pos != -1 and pos < insert_pos:
-                                    insert_pos = pos
-                            if insert_pos < len(cleaned_query):
-                                cleaned_query = cleaned_query[:insert_pos] + join_clause + "\n" + cleaned_query[insert_pos:]
-                            else:
-                                cleaned_query += "\n" + join_clause
+                        cleaned_query = _insert_join_clause(cleaned_query, join_clause)
                         from_join_tables.add(missing_table.lower())
                         if prefix:
-                            cleaned_query = re.sub(rf"\b{re.escape(prefix)}\.{re.escape(col)}\b", f"{missing_table}.{col}", cleaned_query)
+                            cleaned_query = re.sub(
+                                rf"\b{re.escape(prefix)}\.{re.escape(col)}\b",
+                                f"{missing_table}.{col}",
+                                cleaned_query,
+                            )
                         break
                     elif t_right == missing_table.lower() and t_left in from_join_tables:
                         target_alias = t_left
-                        m_alias = re.search(rf"\b(?:FROM|JOIN)\s+{re.escape(t_left)}(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b", cleaned_query, re.I)
+                        alias_re = rf"\b(?:FROM|JOIN)\s+{re.escape(t_left)}(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b"
+                        m_alias = re.search(alias_re, cleaned_query, re.I)
                         if m_alias and m_alias.group(1).upper() not in SQL_KEYWORDS:
                             target_alias = m_alias.group(1)
                         join_clause = f"JOIN {missing_table} ON {missing_table}.{c_right} = {target_alias}.{c_left}"
-                        where_pos = cleaned_query.upper().find("WHERE")
-                        if where_pos != -1:
-                            cleaned_query = cleaned_query[:where_pos] + join_clause + "\n" + cleaned_query[where_pos:]
-                        else:
-                            insert_pos = len(cleaned_query)
-                            for kw in ("GROUP BY", "ORDER BY", "LIMIT", ";"):
-                                pos = cleaned_query.upper().find(kw)
-                                if pos != -1 and pos < insert_pos:
-                                    insert_pos = pos
-                            if insert_pos < len(cleaned_query):
-                                cleaned_query = cleaned_query[:insert_pos] + join_clause + "\n" + cleaned_query[insert_pos:]
-                            else:
-                                cleaned_query += "\n" + join_clause
+                        cleaned_query = _insert_join_clause(cleaned_query, join_clause)
                         from_join_tables.add(missing_table.lower())
                         if prefix:
-                            cleaned_query = re.sub(rf"\b{re.escape(prefix)}\.{re.escape(col)}\b", f"{missing_table}.{col}", cleaned_query)
+                            cleaned_query = re.sub(
+                                rf"\b{re.escape(prefix)}\.{re.escape(col)}\b",
+                                f"{missing_table}.{col}",
+                                cleaned_query,
+                            )
                         break
 
         # Check for alias.col where col does NOT belong to the table bound to that alias
         alias_to_table: Dict[str, str] = {}
-        for m in re.finditer(r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_.]+)(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b", cleaned_query, re.IGNORECASE):
+        qualified_alias_pat = r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_.]+)(?:\s+AS)?\s+([a-zA-Z0-9_]+)\b"
+        for m in re.finditer(qualified_alias_pat, cleaned_query, re.IGNORECASE):
             tbl = m.group(1)
             al = m.group(2)
             if al.upper() not in SQL_KEYWORDS:
@@ -669,52 +737,74 @@ class LocalLLMClient(LLMClient):
         for al, col in unique_mismatches:
             if al in alias_to_table:
                 bound_table = alias_to_table[al]
-                table_cols = [c.split()[0].lower() for c in cur_schema_tables.get(bound_table, [])]
-                if col.lower() not in table_cols:
+                table_cols = [c.split()[0].lower() for c in cur_schema_tables_ci.get(bound_table.lower(), [])]
+                if table_cols and col.lower() not in table_cols:
                     for actual_table, cols in cur_schema_tables.items():
                         if any(c.split()[0].lower() == col.lower() for c in cols):
                             prefix_base = re.sub(r"[^a-zA-Z0-9]", "", actual_table)[:3].lower()
-                            new_alias = f"{prefix_base}1" if f"{prefix_base}1" not in alias_to_table else f"{prefix_base}2"
+                            new_alias = (
+                                f"{prefix_base}1"
+                                if f"{prefix_base}1" not in alias_to_table
+                                else f"{prefix_base}2"
+                            )
+                            joined_alias = False
                             if new_alias not in alias_to_table:
                                 for j in cur_schema_joins:
                                     p = j.split("→")
-                                    if len(p) == 2:
-                                        l_tbl = p[0].strip().rsplit(".", 1)[0]
-                                        r_tbl = p[1].strip().rsplit(".", 1)[0]
-                                        l_col = p[0].strip().rsplit(".", 1)[1]
-                                        r_col = p[1].strip().rsplit(".", 1)[1]
-                                        if l_tbl.lower() == actual_table.lower() and r_tbl.lower() == bound_table.lower():
-                                            join_clause = f"JOIN {actual_table} AS {new_alias} ON {new_alias}.{l_col} = {al}.{r_col}"
-                                            added_self_joins.append(join_clause)
-                                            alias_to_table[new_alias] = actual_table
-                                            break
-                                        elif r_tbl.lower() == actual_table.lower() and l_tbl.lower() == bound_table.lower():
-                                            join_clause = f"JOIN {actual_table} AS {new_alias} ON {new_alias}.{r_col} = {al}.{l_col}"
-                                            added_self_joins.append(join_clause)
-                                            alias_to_table[new_alias] = actual_table
-                                            break
-                            cleaned_query = re.sub(rf"\b{re.escape(al)}\.{re.escape(col)}\b", f"{new_alias}.{col}", cleaned_query)
+                                    if len(p) != 2:
+                                        continue
+                                    l_part, r_part = p[0].strip(), p[1].strip()
+                                    if "." not in l_part or "." not in r_part:
+                                        continue
+                                    l_tbl, l_col = l_part.rsplit(".", 1)
+                                    r_tbl, r_col = r_part.rsplit(".", 1)
+                                    if l_tbl.lower() == actual_table.lower() and r_tbl.lower() == bound_table.lower():
+                                        join_clause = (
+                                            f"JOIN {actual_table} AS {new_alias} "
+                                            f"ON {new_alias}.{l_col} = {al}.{r_col}"
+                                        )
+                                        added_self_joins.append(join_clause)
+                                        alias_to_table[new_alias] = actual_table
+                                        joined_alias = True
+                                        break
+                                    elif r_tbl.lower() == actual_table.lower() and l_tbl.lower() == bound_table.lower():
+                                        join_clause = (
+                                            f"JOIN {actual_table} AS {new_alias} "
+                                            f"ON {new_alias}.{r_col} = {al}.{l_col}"
+                                        )
+                                        added_self_joins.append(join_clause)
+                                        alias_to_table[new_alias] = actual_table
+                                        joined_alias = True
+                                        break
+                            if joined_alias or alias_to_table.get(new_alias, "").lower() == actual_table.lower():
+                                cleaned_query = re.sub(
+                                    rf"\b{re.escape(al)}\.{re.escape(col)}\b",
+                                    f"{new_alias}.{col}",
+                                    cleaned_query,
+                                )
                             break
 
         if added_self_joins:
-            where_pos = cleaned_query.upper().find("WHERE")
-            join_str = "\n" + "\n".join(added_self_joins) + "\n"
-            if where_pos != -1:
-                cleaned_query = cleaned_query[:where_pos] + join_str + cleaned_query[where_pos:]
-            else:
-                cleaned_query += join_str
+            cleaned_query = _insert_join_clause(cleaned_query, "\n".join(added_self_joins))
 
         # Expand SELECT * if emitted, to comply with validation rules
-        if re.search(r"\bSELECT\s+\*\s+FROM\s+([a-zA-Z0-9_.]+)", cleaned_query, re.IGNORECASE):
-            match = re.search(r"\bSELECT\s+\*\s+FROM\s+([a-zA-Z0-9_.]+)(.*)", cleaned_query, re.IGNORECASE | re.DOTALL)
-            if match:
-                table_name = match.group(1)
-                rest = match.group(2)
-                table_match = re.search(rf"TABLE\s+{re.escape(table_name)}\s*\((.*?)\)", schema)
-                if table_match:
-                    raw_cols = [c.strip().split()[0] for c in split_schema_cols(table_match.group(1)) if c.strip()]
-                    if raw_cols:
-                        cleaned_query = f"SELECT {', '.join(raw_cols)} FROM {table_name}{rest}"
+        star_match = re.search(
+            r"\bSELECT\s+\*\s+FROM\s+([a-zA-Z0-9_.]+)",
+            cleaned_query,
+            re.IGNORECASE,
+        )
+        if star_match:
+            table_name = star_match.group(1)
+            table_match = re.search(rf"TABLE\s+{re.escape(table_name)}\s*\((.*?)\)", schema)
+            if table_match:
+                raw_cols = [c.strip().split()[0] for c in split_schema_cols(table_match.group(1)) if c.strip()]
+                if raw_cols:
+                    replacement = f"SELECT {', '.join(raw_cols)} FROM {table_name}"
+                    cleaned_query = (
+                        cleaned_query[:star_match.start()]
+                        + replacement
+                        + cleaned_query[star_match.end():]
+                    )
 
         # Fake callback updates if custom tracker callback provided
         if callbacks:

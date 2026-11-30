@@ -243,13 +243,15 @@ class TeshQuery:
         )
         if not self.db_url or is_default:
             self.db_url = conn.db_url
+            self._engine = None
+            self._schema_cache = None
         return conn
 
     def get_connection(self, name: Optional[str] = None) -> Any:
         """Retrieve a registered named database connection."""
         return connection_manager.get_named_connection(name)
 
-    def list_connections(self) -> Dict[str, Dict[str, Any]]:
+    def list_connections(self) -> List[Dict[str, Any]]:
         """List all registered named database connections with masked credentials."""
         return connection_manager.list_connections()
 
@@ -262,6 +264,8 @@ class TeshQuery:
             ).db_url
         elif not connection_manager._connections:
             self.db_url = None
+        self._engine = None
+        self._schema_cache = None
 
     def test_named_connection(self, name: str) -> Tuple[bool, str]:
         """Test a named database connection, returning (success, message)."""
@@ -271,6 +275,8 @@ class TeshQuery:
         """Set the default named database connection."""
         connection_manager.set_default_connection(name, persist=persist)
         self.db_url = connection_manager.get_named_connection(name).db_url
+        self._engine = None
+        self._schema_cache = None
 
     @property
     def engine(self) -> TeshEngine:
@@ -394,15 +400,31 @@ class TeshQuery:
         sql_query: str,
         parameters: Optional[Dict[str, Any]] = None,
         connection: Optional[str] = None,
+        read_only: bool = True,
     ) -> QueryResult:
-        """Execute a raw SQL query and return a QueryResult."""
+        """Execute a validated SQL query and return a QueryResult."""
+        from teshq.core.dialect import detect_dialect
+        from teshq.core.models import SQLQuery
         from teshq.core.query import execute_sql_query
+        from teshq.core.sql_validator import validate_sql
+        from teshq.core.validation import ValidationError
 
         target_url = self.db_url
         if connection:
             target_url = connection_manager.get_named_connection(connection).db_url
         elif not target_url and connection_manager._connections:
             target_url = connection_manager.get_named_connection(None).db_url
+
+        if not target_url:
+            raise ValueError("Database URL is required. Set DATABASE_URL or configure a named connection.")
+
+        dialect = str(detect_dialect(target_url))
+        validate_sql(sql_query, dialect=dialect)
+        if read_only and not SQLQuery(query=sql_query, parameters=parameters or {}).is_read_only():
+            raise ValidationError(
+                "Only read-only SELECT/WITH queries are allowed when read_only=True.",
+                field="sql",
+            )
 
         raw_results = execute_sql_query(
             db_url=target_url, query=sql_query, parameters=parameters or {}
@@ -496,8 +518,25 @@ class TeshQuery:
             df = result.dataframe
             if not output_path:
                 raise ValueError("output_path is required when output_format='excel'.")
-            df.to_excel(output_path, index=False)
+            from teshq.utils.save import save_to_excel
+            save_to_excel(df, output_path)
             return output_path
+
+        elif output_format == "parquet":
+            df = result.dataframe
+            if not output_path:
+                raise ValueError("output_path is required when output_format='parquet'.")
+            from teshq.utils.save import save_to_parquet
+            save_to_parquet(df, output_path)
+            return output_path
+
+        elif output_format == "jsonl":
+            df = result.dataframe
+            if output_path:
+                from teshq.utils.save import save_to_jsonl
+                save_to_jsonl(df, output_path)
+                return output_path
+            return df.to_json(orient="records", lines=True)
 
         elif output_format == "dict":
             if return_sql:
@@ -606,9 +645,18 @@ class TeshQuery:
         """
         Full pipeline returning the rich ``QueryResult`` object.
         """
+        from teshq.core.schema_graph import SchemaGraph
+
+        schema_graph: Optional[SchemaGraph] = None
+        if schema:
+            schema_graph = SchemaGraph.from_text(schema)
+        elif schema_file:
+            schema_graph = SchemaGraph.from_schema_file(str(schema_file))
+
         engine_result = self.engine.query(
             natural_language_query,
             dry_run=False,
+            schema_graph=schema_graph,
             cancellation_token=cancellation_token,
             event_callback=event_callback,
             context=context,
@@ -630,6 +678,7 @@ class TeshQuery:
         natural_language_query: str,
         cancellation_token: Optional[Any] = None,
         context: Optional[str] = None,
+        connection: Optional[str] = None,
     ) -> Iterator["QueryEvent"]:
         """
         Execute a query while synchronously streaming fine-grained QueryEvent instances.
@@ -654,6 +703,7 @@ class TeshQuery:
                     cancellation_token=cancellation_token,
                     event_callback=_on_event,
                     context=context,
+                    connection=connection,
                 )
             except Exception as exc:
                 event_queue.put(QueryEvent(event_type=EventType.ERROR, stage="error", message=str(exc)))
@@ -674,6 +724,7 @@ class TeshQuery:
         natural_language_query: str,
         cancellation_token: Optional[Any] = None,
         context: Optional[str] = None,
+        connection: Optional[str] = None,
     ) -> AsyncIterator["QueryEvent"]:
         """
         Execute a query while asynchronously streaming fine-grained QueryEvent instances.
@@ -686,8 +737,14 @@ class TeshQuery:
         event_queue: asyncio.Queue[Optional[QueryEvent]] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
+        def _safe_put(item: Optional[QueryEvent]) -> None:
+            try:
+                loop.call_soon_threadsafe(event_queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
         def _on_event(evt: QueryEvent) -> None:
-            loop.call_soon_threadsafe(event_queue.put_nowait, evt)
+            _safe_put(evt)
 
         def _worker() -> None:
             try:
@@ -697,11 +754,12 @@ class TeshQuery:
                     cancellation_token=cancellation_token,
                     event_callback=_on_event,
                     context=context,
+                    connection=connection,
                 )
             except Exception as exc:
                 _on_event(QueryEvent(event_type=EventType.ERROR, stage="error", message=str(exc)))
             finally:
-                loop.call_soon_threadsafe(event_queue.put_nowait, None)
+                _safe_put(None)
 
         loop.run_in_executor(None, _worker)
 

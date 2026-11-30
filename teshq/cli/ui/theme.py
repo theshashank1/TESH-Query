@@ -1,17 +1,9 @@
 """
-TESH-Query — "Obsidian Instrument" Design System.
+TESH-Query — "Slate & Ocean Teal" Design System.
 
-A precision-focused design language for terminal interfaces.
-Every color, symbol, and spacing decision communicates state —
-nothing is decorative.
-
-Design tenets:
-  1.  Information first, decoration never
-  2.  4-layer surface depth for spatial hierarchy
-  3.  5-tier text hierarchy for scanability
-  4.  Semantic color only — green/red/amber/cyan mean one thing each
-  5.  Symbols carry meaning; color reinforces but never replaces
-  6.  Progressive disclosure — summaries first, details on demand
+A cohesive, adaptive design language for terminal interfaces.
+Clean neutral slate neutrals paired with ocean teal and sky accents ensure
+crisp legibility on both dark and light terminal themes.
 """
 
 import sys
@@ -24,117 +16,99 @@ from rich.text import Text
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  COLOR PALETTE — "Obsidian Instrument"
+#  COLOR PALETTE — "Slate & Ocean Teal"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class Colors:
-    """
-    Precision color tokens.
+    """Cohesive Slate & Ocean Teal color tokens."""
 
-    Muted, restrained palette designed for extended sessions.
-    Indigo primary conveys intelligence and precision.
-    Semantic colors are unambiguous.
-    """
+    # Surfaces (4-layer slate depth for badges & explicit fills)
+    BG_VOID = "#0B1120"
+    BG_BASE = "#0F172A"
+    SURFACE_1 = "#1E293B"
+    SURFACE_2 = "#273549"
+    SURFACE_3 = "#334155"
 
-    # ── Surfaces (4-layer depth) ──────────────────────────────────────────
-    BG_VOID      = "#0A0A0F"   # Deepest — behind everything
-    BG_BASE      = "#12121A"   # App canvas
-    SURFACE_1    = "#1A1A25"   # Card / panel surface
-    SURFACE_2    = "#222230"   # Elevated (hover, active)
-    SURFACE_3    = "#2A2A38"   # Overlay, modal
+    # Borders (3-tier slate)
+    BORDER_NONE = "#1E293B"
+    BORDER_SUBTLE = "#334155"
+    BORDER_DEFAULT = "#475569"
+    BORDER_FOCUS = "#14B8A6"
 
-    # ── Borders (3-tier) ──────────────────────────────────────────────────
-    BORDER_NONE    = "#1A1A25"   # Invisible (same as surface)
-    BORDER_SUBTLE  = "#2A2A38"   # Subtle separator
-    BORDER_DEFAULT = "#3A3A48"   # Standard visible border
-    BORDER_FOCUS   = "#6366F1"   # Focused / active element
+    # Brand — Ocean Teal
+    PRIMARY = "#14B8A6"
+    PRIMARY_HOVER = "#2DD4BF"
+    PRIMARY_MUTED = "#0D9488"
+    PRIMARY_GLOW = "#5EEAD4"
 
-    # ── Brand — Indigo (intelligence, precision) ──────────────────────────
-    PRIMARY        = "#6366F1"   # Indigo 500 — interactive
-    PRIMARY_HOVER  = "#818CF8"   # Indigo 400 — hover / highlight
-    PRIMARY_MUTED  = "#4338CA"   # Indigo 700 — subtle emphasis
-    PRIMARY_GLOW   = "#A5B4FC"   # Indigo 300 — glow ring (rare)
+    # Semantic State
+    SUCCESS = "#10B981"
+    SUCCESS_DIM = "#059669"
+    WARNING = "#F59E0B"
+    WARNING_DIM = "#D97706"
+    ERROR = "#F43F5E"
+    ERROR_DIM = "#E11D48"
+    INFO = "#38BDF8"
 
-    # ── Semantic State ────────────────────────────────────────────────────
-    SUCCESS     = "#10B981"   # Emerald 500 — confirmed, fast, positive
-    SUCCESS_DIM = "#059669"   # Emerald 600 — completed state
-    WARNING     = "#F59E0B"   # Amber 500 — caution, attention
-    WARNING_DIM = "#D97706"   # Amber 600 — deep caution
-    ERROR       = "#EF4444"   # Red 500 — failure, alert
-    ERROR_DIM   = "#DC2626"   # Red 600 — critical
-    INFO        = "#06B6D4"   # Cyan 500 — educational, hint
+    # Special Accents
+    AI_ACCENT = "#38BDF8"
+    DB_ACCENT = "#2DD4BF"
+    SQL_ACCENT = "#7DD3FC"
 
-    # ── Special Accents ───────────────────────────────────────────────────
-    AI_ACCENT   = "#A78BFA"   # Violet 400 — AI responses
-    DB_ACCENT   = "#2DD4BF"   # Teal 400 — database context
-    SQL_ACCENT  = "#38BDF8"   # Sky 400 — SQL syntax emphasis
+    # Text (adaptive 5-tier hierarchy)
+    TEXT_PRIMARY = "default"
+    TEXT_SECONDARY = "default"
+    TEXT_TERTIARY = "#94A3B8"
+    TEXT_MUTED = "#64748B"
+    TEXT_GHOST = "#475569"
 
-    # ── Text (5-tier hierarchy) ───────────────────────────────────────────
-    TEXT_PRIMARY   = "#F1F1F6"   # Headlines, important content
-    TEXT_SECONDARY = "#C8C8D4"   # Body text
-    TEXT_TERTIARY  = "#8888A0"   # Descriptions, labels
-    TEXT_MUTED     = "#5E5E78"   # Timestamps, metadata
-    TEXT_GHOST     = "#3A3A50"   # Watermarks, disabled, ultra-dim
-
-    # ── Backward-compatibility aliases ────────────────────────────────────
-    # These map old token names to new palette values so existing code
-    # that hasn't been migrated yet keeps working.
+    # Backward-compatibility aliases
     PRIMARY_LIGHT = PRIMARY_HOVER
-    PRIMARY_DARK  = PRIMARY_MUTED
-    SECONDARY     = AI_ACCENT
-    SECONDARY_DIM = "#7C3AED"
-    ACCENT        = "#F472B6"
-    ACCENT_HOT    = "#EC4899"
-    TEAL          = DB_ACCENT
-    SUCCESS_DARK  = SUCCESS_DIM
-    WARNING_DARK  = WARNING_DIM
-    ERROR_DARK    = ERROR_DIM
-    BG_DEEP       = BG_VOID
-    BG_BASE_OLD   = BG_BASE
-    SURFACE       = SURFACE_1
+    PRIMARY_DARK = PRIMARY_MUTED
+    SECONDARY = AI_ACCENT
+    SECONDARY_DIM = "#0284C7"
+    ACCENT = AI_ACCENT
+    ACCENT_HOT = "#0EA5E9"
+    TEAL = DB_ACCENT
+    SUCCESS_DARK = SUCCESS_DIM
+    WARNING_DARK = WARNING_DIM
+    ERROR_DARK = ERROR_DIM
+    BG_DEEP = BG_VOID
+    BG_BASE_OLD = BG_BASE
+    SURFACE = SURFACE_1
     SURFACE_HOVER = SURFACE_2
-    OVERLAY       = SURFACE_3
-    BORDER        = BORDER_DEFAULT
-    BORDER_GLOW   = BORDER_FOCUS
-    TEXT          = TEXT_PRIMARY
-    TEXT_BODY     = TEXT_SECONDARY
+    OVERLAY = SURFACE_3
+    BORDER = BORDER_DEFAULT
+    BORDER_GLOW = BORDER_FOCUS
+    TEXT = TEXT_PRIMARY
+    TEXT_BODY = TEXT_SECONDARY
     TEXT_MUTED_OLD = TEXT_TERTIARY
-    MUTED         = TEXT_TERTIARY
-    DIM           = TEXT_MUTED
-    GHOST         = TEXT_GHOST
-    CARD_BG       = SURFACE_1
+    MUTED = TEXT_TERTIARY
+    DIM = TEXT_MUTED
+    GHOST = TEXT_GHOST
+    CARD_BG = SURFACE_1
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  TYPOGRAPHY SYSTEM
-# ═══════════════════════════════════════════════════════════════════════════════
 
 class Typography:
     """Semantic typography tokens for Rich markup."""
-    HEADLINE  = "bold"            # Panel titles, prompts
-    BODY      = ""                # Primary content
-    CAPTION   = "dim"             # Metadata, timestamps
-    OVERLINE  = "dim bold"        # Section labels (DATABASE, AI ENGINE)
-    CODE      = "bold"            # SQL keywords, commands
-    EMPHASIS  = "italic"          # Subtle emphasis
 
+    HEADLINE = "bold"
+    BODY = ""
+    CAPTION = "dim"
+    OVERLINE = "dim bold"
+    CODE = "bold"
+    EMPHASIS = "italic"
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  SPACING SYSTEM
-# ═══════════════════════════════════════════════════════════════════════════════
 
 class Spacing:
     """Padding tuples (vertical, horizontal) for Rich panels."""
-    NONE     = (0, 0)
-    COMPACT  = (0, 1)
-    NORMAL   = (0, 2)
-    RELAXED  = (1, 2)
+
+    NONE = (0, 0)
+    COMPACT = (0, 1)
+    NORMAL = (0, 2)
+    RELAXED = (1, 2)
     GENEROUS = (1, 3)
 
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  ICONS — Functional Symbols with Graceful Fallbacks
-# ═══════════════════════════════════════════════════════════════════════════════
 
 def _supports_unicode() -> bool:
     """Check if the terminal safely supports UTF-8 symbols."""
@@ -151,62 +125,50 @@ SUPPORTS_UNICODE = _supports_unicode()
 
 
 class Icons:
-    """
-    Functional iconography — every symbol communicates state.
-
-    No decorative emoji. Each icon has a semantic purpose and an
-    ASCII fallback for compatibility.
-    """
+    """Functional iconography with ASCII fallbacks."""
 
     _SYMBOLS = {
-        # ── Prompt & Navigation ───────────────────────────────────────
-        "prompt":     ("›", ">"),
-        "arrow":      ("→", "->"),
-        "arrow_d":    ("↓", "v"),
-        "expand":     ("▸", ">"),
-        "collapse":   ("▾", "v"),
-        "chevron":    ("›", ">"),
-        "chevron_d":  ("»", ">>"),
-        "bullet":     ("·", "*"),
-
-        # ── Status ────────────────────────────────────────────────────
-        "check":      ("✓", "+"),
-        "cross":      ("✗", "x"),
-        "warn":       ("!", "!"),
-        "info":       ("i", "i"),
+        "prompt": ("›", ">"),
+        "arrow": ("→", "->"),
+        "arrow_d": ("↓", "v"),
+        "expand": ("▸", ">"),
+        "collapse": ("▾", "v"),
+        "chevron": ("›", ">"),
+        "chevron_d": ("»", ">>"),
+        "bullet": ("·", "*"),
+        "check": ("✓", "+"),
+        "cross": ("✗", "x"),
+        "warn": ("!", "!"),
+        "info": ("i", "i"),
         "dot_filled": ("●", "(*)"),
-        "dot_empty":  ("○", "( )"),
-        "dot_pulse":  ("◦", "( )"),
-        "dot_ai":     ("◎", "(@)"),
-
-        # ── Block & Structure ─────────────────────────────────────────
-        "block":      ("▌", "|"),
-        "block_err":  ("▌", "|"),
-        "block_ai":   ("▌", "|"),
-        "separator":  ("·", "."),
-
-        # ── Domain ────────────────────────────────────────────────────
-        "database":   ("⊙", "[DB]"),
-        "table":      ("⊞", "[T]"),
-        "key":        ("⚿", "[PK]"),
-        "link":       ("⇢", "->"),
-        "search":     ("/", "/"),
-        "time":       ("◷", "[t]"),
-        "rows":       ("≡", "="),
-        "token":      ("◈", "#"),
-        "cost":       ("◇", "$"),
-        "copy":       ("⊞", "[C]"),
-        "ai":         ("◎", "[@]"),
-        "gear":       ("⚙", "[G]"),
-        "bolt":       ("⚡", ">"),
-        "sparkle":    ("✦", "*"),
-        "shield":     ("◆", "[S]"),
-        "brain":      ("◎", "@"),
-        "pulse":      ("◌", "o"),
-        "star":       ("★", "*"),
-        "wave":       ("~", "~"),
-        "rocket":     ("»", ">>"),
-        "sparkles":   ("✧", "~"),
+        "dot_empty": ("○", "( )"),
+        "dot_pulse": ("◦", "( )"),
+        "dot_ai": ("◎", "(@)"),
+        "block": ("▌", "|"),
+        "block_err": ("▌", "|"),
+        "block_ai": ("▌", "|"),
+        "separator": ("·", "."),
+        "database": ("⊙", "[DB]"),
+        "table": ("⊞", "[T]"),
+        "key": ("⚿", "[PK]"),
+        "link": ("⇢", "->"),
+        "search": ("/", "/"),
+        "time": ("◷", "[t]"),
+        "rows": ("≡", "="),
+        "token": ("◈", "#"),
+        "cost": ("◇", "$"),
+        "copy": ("⊞", "[C]"),
+        "ai": ("◎", "[@]"),
+        "gear": ("⚙", "[G]"),
+        "bolt": ("⚡", ">"),
+        "sparkle": ("✦", "*"),
+        "shield": ("◆", "[S]"),
+        "brain": ("◎", "@"),
+        "pulse": ("◌", "o"),
+        "star": ("★", "*"),
+        "wave": ("~", "~"),
+        "rocket": ("»", ">>"),
+        "sparkles": ("✧", "~"),
     }
 
     @classmethod
@@ -214,137 +176,211 @@ class Icons:
         pair = cls._SYMBOLS.get(name, ("?", "?"))
         return pair[0] if SUPPORTS_UNICODE else pair[1]
 
-    # ── Prompt & Navigation ───────────────────────────────────────────
     @classmethod
-    def prompt(cls) -> str: return cls._icon("prompt")
-    @classmethod
-    def arrow(cls) -> str: return cls._icon("arrow")
-    @classmethod
-    def arrow_r(cls) -> str: return cls._icon("arrow")
-    @classmethod
-    def arrow_d(cls) -> str: return cls._icon("arrow_d")
-    @classmethod
-    def expand(cls) -> str: return cls._icon("expand")
-    @classmethod
-    def collapse(cls) -> str: return cls._icon("collapse")
-    @classmethod
-    def chevron(cls) -> str: return cls._icon("chevron")
-    @classmethod
-    def chevron_d(cls) -> str: return cls._icon("chevron_d")
-    @classmethod
-    def bullet(cls) -> str: return cls._icon("bullet")
+    def prompt(cls) -> str:
+        return cls._icon("prompt")
 
-    # ── Status ────────────────────────────────────────────────────────
     @classmethod
-    def check(cls) -> str: return cls._icon("check")
-    @classmethod
-    def cross(cls) -> str: return cls._icon("cross")
-    @classmethod
-    def warn(cls) -> str: return cls._icon("warn")
-    @classmethod
-    def info(cls) -> str: return cls._icon("info")
-    @classmethod
-    def dot_filled(cls) -> str: return cls._icon("dot_filled")
-    @classmethod
-    def dot_empty(cls) -> str: return cls._icon("dot_empty")
-    @classmethod
-    def dot_pulse(cls) -> str: return cls._icon("dot_pulse")
-    @classmethod
-    def dot_green(cls) -> str: return cls._icon("dot_filled")
-    @classmethod
-    def dot_yellow(cls) -> str: return cls._icon("dot_filled")
-    @classmethod
-    def dot_red(cls) -> str: return cls._icon("dot_filled")
+    def arrow(cls) -> str:
+        return cls._icon("arrow")
 
-    # ── Block & Structure ─────────────────────────────────────────────
     @classmethod
-    def block(cls) -> str: return cls._icon("block")
-    @classmethod
-    def block_err(cls) -> str: return cls._icon("block_err")
-    @classmethod
-    def block_ai(cls) -> str: return cls._icon("block_ai")
-    @classmethod
-    def separator(cls) -> str: return cls._icon("separator")
+    def arrow_r(cls) -> str:
+        return cls._icon("arrow")
 
-    # ── Domain ────────────────────────────────────────────────────────
     @classmethod
-    def database(cls) -> str: return cls._icon("database")
+    def arrow_d(cls) -> str:
+        return cls._icon("arrow_d")
+
     @classmethod
-    def table(cls) -> str: return cls._icon("table")
+    def expand(cls) -> str:
+        return cls._icon("expand")
+
     @classmethod
-    def key(cls) -> str: return cls._icon("key")
+    def collapse(cls) -> str:
+        return cls._icon("collapse")
+
     @classmethod
-    def link(cls) -> str: return cls._icon("link")
+    def chevron(cls) -> str:
+        return cls._icon("chevron")
+
     @classmethod
-    def search(cls) -> str: return cls._icon("search")
+    def chevron_d(cls) -> str:
+        return cls._icon("chevron_d")
+
     @classmethod
-    def time(cls) -> str: return cls._icon("time")
+    def bullet(cls) -> str:
+        return cls._icon("bullet")
+
     @classmethod
-    def clock(cls) -> str: return cls._icon("time")
+    def check(cls) -> str:
+        return cls._icon("check")
+
     @classmethod
-    def rows(cls) -> str: return cls._icon("rows")
+    def cross(cls) -> str:
+        return cls._icon("cross")
+
     @classmethod
-    def token(cls) -> str: return cls._icon("token")
+    def warn(cls) -> str:
+        return cls._icon("warn")
+
     @classmethod
-    def cost(cls) -> str: return cls._icon("cost")
+    def info(cls) -> str:
+        return cls._icon("info")
+
     @classmethod
-    def copy(cls) -> str: return cls._icon("copy")
+    def dot_filled(cls) -> str:
+        return cls._icon("dot_filled")
+
     @classmethod
-    def ai(cls) -> str: return cls._icon("ai")
+    def dot_empty(cls) -> str:
+        return cls._icon("dot_empty")
+
     @classmethod
-    def gear(cls) -> str: return cls._icon("gear")
+    def dot_pulse(cls) -> str:
+        return cls._icon("dot_pulse")
+
     @classmethod
-    def bolt(cls) -> str: return cls._icon("bolt")
+    def dot_green(cls) -> str:
+        return cls._icon("dot_filled")
+
     @classmethod
-    def sparkle(cls) -> str: return cls._icon("sparkle")
+    def dot_yellow(cls) -> str:
+        return cls._icon("dot_filled")
+
     @classmethod
-    def sparkles(cls) -> str: return cls._icon("sparkles")
+    def dot_red(cls) -> str:
+        return cls._icon("dot_filled")
+
     @classmethod
-    def shield(cls) -> str: return cls._icon("shield")
+    def block(cls) -> str:
+        return cls._icon("block")
+
     @classmethod
-    def brain(cls) -> str: return cls._icon("brain")
+    def block_err(cls) -> str:
+        return cls._icon("block_err")
+
     @classmethod
-    def pulse(cls) -> str: return cls._icon("pulse")
+    def block_ai(cls) -> str:
+        return cls._icon("block_ai")
+
     @classmethod
-    def star(cls) -> str: return cls._icon("star")
+    def separator(cls) -> str:
+        return cls._icon("separator")
+
     @classmethod
-    def wave(cls) -> str: return cls._icon("wave")
+    def database(cls) -> str:
+        return cls._icon("database")
+
     @classmethod
-    def rocket(cls) -> str: return cls._icon("rocket")
+    def table(cls) -> str:
+        return cls._icon("table")
+
+    @classmethod
+    def key(cls) -> str:
+        return cls._icon("key")
+
+    @classmethod
+    def link(cls) -> str:
+        return cls._icon("link")
+
+    @classmethod
+    def search(cls) -> str:
+        return cls._icon("search")
+
+    @classmethod
+    def time(cls) -> str:
+        return cls._icon("time")
+
+    @classmethod
+    def clock(cls) -> str:
+        return cls._icon("time")
+
+    @classmethod
+    def rows(cls) -> str:
+        return cls._icon("rows")
+
+    @classmethod
+    def token(cls) -> str:
+        return cls._icon("token")
+
+    @classmethod
+    def cost(cls) -> str:
+        return cls._icon("cost")
+
+    @classmethod
+    def copy(cls) -> str:
+        return cls._icon("copy")
+
+    @classmethod
+    def ai(cls) -> str:
+        return cls._icon("ai")
+
+    @classmethod
+    def gear(cls) -> str:
+        return cls._icon("gear")
+
+    @classmethod
+    def bolt(cls) -> str:
+        return cls._icon("bolt")
+
+    @classmethod
+    def sparkle(cls) -> str:
+        return cls._icon("sparkle")
+
+    @classmethod
+    def sparkles(cls) -> str:
+        return cls._icon("sparkles")
+
+    @classmethod
+    def shield(cls) -> str:
+        return cls._icon("shield")
+
+    @classmethod
+    def brain(cls) -> str:
+        return cls._icon("brain")
+
+    @classmethod
+    def pulse(cls) -> str:
+        return cls._icon("pulse")
+
+    @classmethod
+    def star(cls) -> str:
+        return cls._icon("star")
+
+    @classmethod
+    def wave(cls) -> str:
+        return cls._icon("wave")
+
+    @classmethod
+    def rocket(cls) -> str:
+        return cls._icon("rocket")
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  BOX STYLES — Minimal
-# ═══════════════════════════════════════════════════════════════════════════════
+ROUNDED_BOX = box.ROUNDED
+SIMPLE_BOX = box.SIMPLE
+MINIMAL_BOX = box.SIMPLE_HEAVY
+ASCII_BOX = box.ASCII
 
-ROUNDED_BOX  = box.ROUNDED
-SIMPLE_BOX   = box.SIMPLE
-MINIMAL_BOX  = box.SIMPLE_HEAVY
-ASCII_BOX    = box.ASCII
+# Backward compatibility box aliases
+HEAVY_BOX = box.ROUNDED
+DOUBLE_BOX = box.ROUNDED
 
-# Backward compat
-HEAVY_BOX    = box.ROUNDED     # Map heavy -> rounded (softer)
-DOUBLE_BOX   = box.ROUNDED
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  GRADIENT PRESETS — Retained for backward compat, simplified
-# ═══════════════════════════════════════════════════════════════════════════════
 
 GRADIENT_AURORA: List[str] = [
-    "#6366F1", "#818CF8", "#A78BFA", "#6366F1", "#818CF8", "#A78BFA",
+    "#5EEAD4", "#2DD4BF", "#14B8A6", "#38BDF8", "#0EA5E9", "#0284C7",
 ]
 
 GRADIENT_OCEAN: List[str] = [
-    "#06B6D4", "#38BDF8", "#6366F1", "#818CF8", "#A78BFA", "#06B6D4",
+    "#2DD4BF", "#14B8A6", "#38BDF8", "#0EA5E9", "#0284C7", "#14B8A6",
 ]
 
 GRADIENT_SUNSET: List[str] = [
-    "#F59E0B", "#EF4444", "#A78BFA", "#6366F1", "#818CF8", "#38BDF8",
+    "#F59E0B", "#FB7185", "#38BDF8", "#14B8A6", "#2DD4BF", "#5EEAD4",
 ]
 
 GRADIENT_NEON: List[str] = [
-    "#06B6D4", "#2DD4BF", "#10B981", "#38BDF8", "#6366F1", "#A78BFA",
+    "#5EEAD4", "#2DD4BF", "#10B981", "#38BDF8", "#0EA5E9", "#14B8A6",
 ]
 
 
@@ -358,23 +394,19 @@ def gradient_text(text: str, gradient: List[str]) -> Text:
     return rich_text
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#  RICH THEME — Token-to-Style Mapping
-# ═══════════════════════════════════════════════════════════════════════════════
-
 RICH_THEME = Theme({
-    "primary":     Colors.PRIMARY,
-    "secondary":   Colors.AI_ACCENT,
-    "accent":      Colors.AI_ACCENT,
-    "success":     Colors.SUCCESS,
-    "warning":     Colors.WARNING,
-    "error":       Colors.ERROR,
-    "info":        Colors.INFO,
-    "muted":       Colors.TEXT_TERTIARY,
-    "dim":         Colors.TEXT_MUTED,
-    "ghost":       Colors.TEXT_GHOST,
+    "primary": Colors.PRIMARY,
+    "secondary": Colors.AI_ACCENT,
+    "accent": Colors.AI_ACCENT,
+    "success": Colors.SUCCESS,
+    "warning": Colors.WARNING,
+    "error": Colors.ERROR,
+    "info": Colors.INFO,
+    "muted": Colors.TEXT_TERTIARY,
+    "dim": Colors.TEXT_MUTED,
+    "ghost": Colors.TEXT_GHOST,
     "card.border": Colors.BORDER_DEFAULT,
-    "body":        Colors.TEXT_SECONDARY,
+    "body": Colors.TEXT_SECONDARY,
 })
 
 

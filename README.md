@@ -146,10 +146,13 @@ Or configure components directly:
 # Configure your database connection
 teshq config --db
 
-# Choose your AI provider:
-teshq config --gemini            # Google Gemini API key
-teshq config --azure             # Azure OpenAI credentials
-teshq config --local             # Local offline GGUF model
+# Choose your AI provider interactively:
+teshq config --ai
+
+# Or configure non-interactively via scripting flags:
+teshq config --llm-provider google --gemini-api-key "your-key"
+teshq config --llm-provider azure --azure-endpoint "https://..." --azure-deployment "gpt-4o" --azure-api-key "your-key"
+teshq config --llm-provider local --local-model-path "~/.teshq/models/model.gguf"
 ```
 
 *All settings and credentials are encrypted/stored locally at `~/.teshq/`.*
@@ -437,7 +440,7 @@ client.add_connection(name="analytics", db_url="postgresql://user:${DB_PASSWORD}
 
 # List all configured connections (credentials automatically masked)
 for conn in client.list_connections():
-    print(f"[{conn.name}] {conn.dialect} -> {conn.masked_url} (Default: {conn.is_default})")
+    print(f"[{conn['name']}] {conn['dialect']} -> {conn['url']} (Default: {conn['is_default']})")
 
 # Query specific databases by name
 ecom_df = client.query("What are the top 10 products by revenue?", connection="ecommerce")

@@ -43,6 +43,15 @@ def _parse_ts(ts_val: Any) -> Optional[datetime]:
         return None
 
 
+def _infer_provider(model: str) -> str:
+    ml = (model or "").lower()
+    if "gemini" in ml:
+        return "google"
+    if any(tag in ml for tag in ("local", "gguf", "qwen")):
+        return "local"
+    return "azure"
+
+
 def get_summary() -> Dict[str, Any]:
     """Return an aggregated analytics summary for `teshq analytics show`."""
     all_events = load_events()
@@ -69,10 +78,7 @@ def get_summary() -> Dict[str, Any]:
         total_cost = 0.0
         for e in queries:
             model = e.get("model", "")
-            provider = e.get("provider", "")
-            if not provider:
-                # Infer provider from model name
-                provider = "google" if "gemini" in model.lower() else "azure"
+            provider = e.get("provider", "") or _infer_provider(model)
             p_tokens = e.get("prompt_tokens", 0)
             c_tokens = e.get("completion_tokens", 0)
             cost = TokenPricingCalculator.calculate_cost(provider, model, p_tokens, c_tokens)
@@ -90,7 +96,7 @@ def get_summary() -> Dict[str, Any]:
     provider_counts: Dict[str, int] = {}
     model_counts: Dict[str, int] = {}
     for q in queries:
-        prov = q.get("provider") or ("google" if "gemini" in q.get("model", "").lower() else "azure")
+        prov = q.get("provider") or _infer_provider(q.get("model", ""))
         provider_counts[prov] = provider_counts.get(prov, 0) + 1
         model = q.get("model", "unknown")
         if model:

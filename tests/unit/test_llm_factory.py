@@ -127,7 +127,13 @@ class TestBuildAzureLlm:
     def test_raises_if_no_api_key(self, monkeypatch):
         monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
         with pytest.raises(ValueError, match="Azure OpenAI API key is not set"):
-            _build_azure_llm(api_key=None, deployment="dep", endpoint="https://ep.openai.azure.com/", api_version=None, temperature=0)
+            _build_azure_llm(
+                api_key=None,
+                deployment="dep",
+                endpoint="https://ep.openai.azure.com/",
+                api_version=None,
+                temperature=0,
+            )
 
     def test_raises_if_no_endpoint(self, monkeypatch):
         monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)

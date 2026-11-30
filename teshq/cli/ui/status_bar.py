@@ -73,7 +73,9 @@ def render_status_bar(
     # ── Palette hint ──────────────────────────────────────────────────
     if show_palette_hint:
         bar.append(f" {Icons.separator()} ", style=f"{Colors.TEXT_GHOST}")
-        bar.append("/help", style=f"dim {Colors.PRIMARY}")
+        bar.append("/help", style=Colors.PRIMARY)
+        bar.append(" · ", style=Colors.TEXT_GHOST)
+        bar.append("/exit", style=Colors.TEXT_MUTED)
 
     return bar
 

@@ -16,7 +16,7 @@ _cached_grammar = None
 def get_sql_grammar():
     """
     Load and compile the SQL GBNF grammar.
-    
+
     Returns:
         LlamaGrammar object if llama_cpp is installed and grammar is valid, else None.
     """

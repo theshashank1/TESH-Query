@@ -36,7 +36,7 @@ from teshq.core.schema_pruner import _STOP_WORDS
 
 def _tokenize(text: str) -> List[str]:
     """Split *text* into lowercase alpha tokens, excluding stop-words.
-    
+
     Splits snake_case identifiers and handles simple plurals so that natural
     language queries match schema identifiers accurately.
     """
@@ -167,9 +167,14 @@ class SchemaRetriever:
                 # Force-include at least the first (most relevant) table
                 selected_tables.append(table)
                 current_tokens += table_tokens
-                logger.warning(f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})")
+                logger.warning(
+                    f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})"
+                )
 
-        logger.info(f"Retrieved {len(selected_tables)}/{len(candidates)} tables within budget of {budget_tokens} tokens (est: {current_tokens})")
+        logger.info(
+            f"Retrieved {len(selected_tables)}/{len(candidates)} tables "
+            f"within budget of {budget_tokens} tokens (est: {current_tokens})"
+        )
         return selected_tables
 
     # ------------------------------------------------------------------

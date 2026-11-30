@@ -192,8 +192,18 @@ def compare_benchmarks(
         local_errors = sum(1 for r in local_results if r.execution_error is not None)
         local_lat = sum(r.latency_ms for r in local_results) / local_total
 
-        typer.echo(f"| **Execution Match %** | {local_exec/local_total*100:.1f}% ({local_exec}/{local_total}) | {cloud_exec/total*100:.1f}% ({cloud_exec}/{total}) |")
-        typer.echo(f"| **Exact SQL Match %** | {local_exact/local_total*100:.1f}% ({local_exact}/{local_total}) | {cloud_exact/total*100:.1f}% ({cloud_exact}/{total}) |")
+        local_exec_pct = local_exec / local_total * 100
+        cloud_exec_pct = cloud_exec / total * 100
+        local_exact_pct = local_exact / local_total * 100
+        cloud_exact_pct = cloud_exact / total * 100
+        typer.echo(
+            f"| **Execution Match %** | {local_exec_pct:.1f}% ({local_exec}/{local_total}) "
+            f"| {cloud_exec_pct:.1f}% ({cloud_exec}/{total}) |"
+        )
+        typer.echo(
+            f"| **Exact SQL Match %** | {local_exact_pct:.1f}% ({local_exact}/{local_total}) "
+            f"| {cloud_exact_pct:.1f}% ({cloud_exact}/{total}) |"
+        )
         typer.echo(f"| **Database Errors**   | {local_errors}/{local_total} | {cloud_errors}/{total} |")
         typer.echo(f"| **Avg Latency (ms)**  | {local_lat:.2f} ms | {cloud_lat:.2f} ms |")
     else:

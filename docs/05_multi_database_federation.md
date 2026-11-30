@@ -45,7 +45,7 @@ client.add_connection(name="analytics", db_url="postgresql://user:pass@localhost
 
 # List registered connections
 for conn in client.list_connections():
-    print(f"[{conn.name}] {conn.dialect} -> {conn.masked_url} (Default: {conn.is_default})")
+    print(f"[{conn['name']}] {conn['dialect']} -> {conn['url']} (Default: {conn['is_default']})")
 
 # Test named connection health
 healthy, msg = client.test_named_connection("ecommerce")
