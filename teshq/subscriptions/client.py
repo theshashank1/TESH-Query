@@ -16,7 +16,7 @@ import json
 import logging
 import platform
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 import requests
 from pydantic import AliasChoices, BaseModel, EmailStr, Field, field_validator
@@ -308,6 +308,74 @@ class SubscriberClient:
         payload_size = len(json.dumps(data).encode("utf-8"))
         return payload_size <= self.MAX_PAYLOAD_SIZE
 
+    @staticmethod
+    def _map_request_exception(
+        exc: Exception,
+        result_cls: Any,
+        status_enum: Any,
+        service_label: str,
+    ) -> Any:
+        """Convert network/transport exceptions into typed subscription/unsubscribe error results."""
+        if isinstance(exc, requests.exceptions.Timeout):
+            return result_cls(
+                status=status_enum.CLIENT_ERROR,
+                message=f"Request timed out. The {service_label} service may be temporarily unreachable.",
+            )
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return result_cls(
+                status=status_enum.CLIENT_ERROR,
+                message=f"Could not connect to the {service_label} service. Please check your internet connection.",
+            )
+        if isinstance(exc, requests.exceptions.RequestException):
+            return result_cls(
+                status=status_enum.CLIENT_ERROR,
+                message=f"Network error occurred: {str(exc)[:100]}",
+            )
+        return result_cls(
+            status=status_enum.SERVER_ERROR,
+            message=f"An unexpected error occurred: {str(exc)}",
+        )
+
+    def _validate_subscribe_payload(self, name: str, email: str) -> Tuple[Optional[dict], Optional[SubscriptionResult]]:
+        """Validate subscription inputs and build size-checked JSON payload."""
+        try:
+            request = SubscriptionRequest(
+                name=name, email=email, cli_version=self.cli_version, os_type=self.os_type
+            )
+        except Exception as exc:
+            return None, SubscriptionResult(
+                status=SubscriptionStatus.INVALID_INPUT,
+                message=f"Invalid input: {str(exc)}",
+                details={"validation_error": str(exc)},
+            )
+        payload = {"name": request.name, "email": request.email}
+        if not self._check_payload_size(payload):
+            return None, SubscriptionResult(
+                status=SubscriptionStatus.INVALID_INPUT,
+                message="Request payload exceeds maximum size of 2 KB",
+                details={"payload_size_error": "Payload too large"},
+            )
+        return payload, None
+
+    def _validate_unsubscribe_payload(self, email: str) -> Tuple[Optional[dict], Optional[UnsubscribeResult]]:
+        """Validate unsubscription email input and build size-checked JSON payload."""
+        try:
+            request = UnsubscribeRequest(email=email, cli_version=self.cli_version, os_type=self.os_type)
+        except Exception as exc:
+            return None, UnsubscribeResult(
+                status=UnsubscribeStatus.INVALID_INPUT,
+                message=f"Invalid input: {str(exc)}",
+                details={"validation_error": str(exc)},
+            )
+        payload = {"email": request.email}
+        if not self._check_payload_size(payload):
+            return None, UnsubscribeResult(
+                status=UnsubscribeStatus.INVALID_INPUT,
+                message="Request payload exceeds maximum size of 2 KB",
+                details={"payload_size_error": "Payload too large"},
+            )
+        return payload, None
+
     def subscribe(self, name: str, email: str) -> SubscriptionResult:
         """
         Subscribe a user to TESHQ updates.
@@ -319,74 +387,22 @@ class SubscriberClient:
         Returns:
             SubscriptionResult with status and details
         """
-        try:
-            request = SubscriptionRequest(
-                name=name,
-                email=email,
-                cli_version=self.cli_version,
-                os_type=self.os_type,
-            )
-        except Exception as e:
-            return SubscriptionResult(
-                status=SubscriptionStatus.INVALID_INPUT,
-                message=f"Invalid input: {str(e)}",
-                details={"validation_error": str(e)},
-            )
-
-        payload = {
-            "name": request.name,
-            "email": request.email,
-        }
-
-        if not self._check_payload_size(payload):
-            return SubscriptionResult(
-                status=SubscriptionStatus.INVALID_INPUT,
-                message="Request payload exceeds maximum size of 2 KB",
-                details={"payload_size_error": "Payload too large"},
-            )
+        payload, validation_error = self._validate_subscribe_payload(name, email)
+        if validation_error is not None:
+            return validation_error
 
         try:
-            response = self.session.post(
-                self.subscribe_endpoint,
-                json=payload,
-                timeout=self.timeout,
-            )
-
-            if response.status_code == 201:
-                return self._handle_success_response(response, is_created=True)
-            elif response.status_code == 200:
-                return self._handle_success_response(response, is_created=False)
-            elif response.status_code == 503:
+            response = self.session.post(self.subscribe_endpoint, json=payload, timeout=self.timeout)
+            if response.status_code in (200, 201):
+                return self._handle_success_response(response, is_created=(response.status_code == 201))
+            if response.status_code == 503:
                 return SubscriptionResult(
                     status=SubscriptionStatus.SERVICE_UNAVAILABLE,
                     message="Subscription service is temporarily unavailable. Please try again later.",
                 )
-            else:
-                return self._handle_error_response(response)
-
-        except requests.exceptions.Timeout:
-            return SubscriptionResult(
-                status=SubscriptionStatus.CLIENT_ERROR,
-                message="Request timed out. The subscription service may be temporarily unreachable.",
-            )
-
-        except requests.exceptions.ConnectionError:
-            return SubscriptionResult(
-                status=SubscriptionStatus.CLIENT_ERROR,
-                message="Could not connect to the subscription service. Please check your internet connection.",
-            )
-
-        except requests.exceptions.RequestException as e:
-            return SubscriptionResult(
-                status=SubscriptionStatus.CLIENT_ERROR,
-                message=f"Network error occurred: {str(e)[:100]}",
-            )
-
-        except Exception as e:
-            return SubscriptionResult(
-                status=SubscriptionStatus.SERVER_ERROR,
-                message=f"An unexpected error occurred: {str(e)}",
-            )
+            return self._handle_error_response(response)
+        except Exception as exc:
+            return self._map_request_exception(exc, SubscriptionResult, SubscriptionStatus, "subscription")
 
     def unsubscribe(self, email: str) -> UnsubscribeResult:
         """
@@ -398,75 +414,27 @@ class SubscriberClient:
         Returns:
             UnsubscribeResult with status and details
         """
-        try:
-            request = UnsubscribeRequest(
-                email=email,
-                cli_version=self.cli_version,
-                os_type=self.os_type,
-            )
-        except Exception as e:
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.INVALID_INPUT,
-                message=f"Invalid input: {str(e)}",
-                details={"validation_error": str(e)},
-            )
-
-        payload = {
-            "email": request.email,
-        }
-
-        if not self._check_payload_size(payload):
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.INVALID_INPUT,
-                message="Request payload exceeds maximum size of 2 KB",
-                details={"payload_size_error": "Payload too large"},
-            )
+        payload, validation_error = self._validate_unsubscribe_payload(email)
+        if validation_error is not None:
+            return validation_error
 
         try:
-            response = self.session.post(
-                self.unsubscribe_endpoint,
-                json=payload,
-                timeout=self.timeout,
-            )
-
+            response = self.session.post(self.unsubscribe_endpoint, json=payload, timeout=self.timeout)
             if response.status_code == 200:
                 return self._handle_unsubscribe_success_response(response)
-            elif response.status_code == 404:
+            if response.status_code == 404:
                 return UnsubscribeResult(
                     status=UnsubscribeStatus.EMAIL_NOT_FOUND,
                     message="Email address not found in our subscription list.",
                 )
-            elif response.status_code == 503:
+            if response.status_code == 503:
                 return UnsubscribeResult(
                     status=UnsubscribeStatus.SERVICE_UNAVAILABLE,
                     message="Unsubscribe service is temporarily unavailable. Please try again later.",
                 )
-            else:
-                return self._handle_unsubscribe_error_response(response)
-
-        except requests.exceptions.Timeout:
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.CLIENT_ERROR,
-                message="Request timed out. The unsubscribe service may be temporarily unreachable.",
-            )
-
-        except requests.exceptions.ConnectionError:
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.CLIENT_ERROR,
-                message="Could not connect to the unsubscribe service. Please check your internet connection.",
-            )
-
-        except requests.exceptions.RequestException as e:
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.CLIENT_ERROR,
-                message=f"Network error occurred: {str(e)[:100]}",
-            )
-
-        except Exception as e:
-            return UnsubscribeResult(
-                status=UnsubscribeStatus.SERVER_ERROR,
-                message=f"An unexpected error occurred: {str(e)}",
-            )
+            return self._handle_unsubscribe_error_response(response)
+        except Exception as exc:
+            return self._map_request_exception(exc, UnsubscribeResult, UnsubscribeStatus, "unsubscribe")
 
     def _handle_success_response(
         self, response: requests.Response, is_created: bool = False

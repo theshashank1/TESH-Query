@@ -8,7 +8,7 @@ and configuration validity using a modular, decorator-based approach.
 import functools
 import time
 from enum import Enum
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -59,8 +59,51 @@ class HealthCheckResult(BaseModel):
 class HealthChecker:
     """Comprehensive and modular health check system."""
 
-    def __init__(self, checks_to_run: Dict[str, Callable] = None):
-        self.check_functions = checks_to_run if checks_to_run is not None else _health_checks
+    def __init__(
+        self,
+        checks_to_run: Dict[str, Callable] = None,
+        connection_name: Optional[str] = None,
+        all_connections: bool = False,
+    ):
+        self.connection_name = connection_name
+        self.all_connections = all_connections
+        if checks_to_run is not None:
+            self.check_functions = checks_to_run
+        elif connection_name or all_connections:
+            self.check_functions = self._build_targeted_checks()
+        else:
+            self.check_functions = _health_checks
+
+    def _build_targeted_checks(self) -> Dict[str, Callable]:
+        """Build health check map scoped to named multi-database connection(s)."""
+        from teshq.core.connection import connection_manager, parse_connection_names
+
+        checks: Dict[str, Callable] = {}
+        try:
+            names = parse_connection_names(self.connection_name, all_connections=self.all_connections)
+        except KeyError as exc:
+            msg = str(exc)
+            return {
+                "configuration": check_configuration,
+                "database_connectivity": lambda m=msg: (HealthStatus.UNHEALTHY, m, {}),
+                "api_connectivity": check_api_connectivity,
+            }
+
+        first_url = connection_manager.get_named_connection(names[0]).db_url
+        checks["configuration"] = lambda u=first_url: check_configuration(database_url_override=u)
+        checks["api_connectivity"] = check_api_connectivity
+
+        for conn_name in names:
+            def _make_check(name: str) -> Callable:
+                def _check() -> Tuple[HealthStatus, str, Dict[str, Any]]:
+                    ok, message = connection_manager.test_named_connection(name)
+                    if ok:
+                        return HealthStatus.HEALTHY, message, {"connection": name}
+                    return HealthStatus.UNHEALTHY, message, {"connection": name}
+                return _check
+
+            checks[f"database:{conn_name}"] = _make_check(conn_name)
+        return checks
 
     def run_all_checks(self) -> Dict[str, Any]:
         """Run all registered health checks and return a comprehensive status report."""
@@ -193,11 +236,11 @@ def _validate_provider_health(provider: str, llm_cfg: Dict[str, Any]) -> Tuple[L
 
 
 @health_check("configuration")
-def check_configuration() -> Tuple[HealthStatus, str, Dict[str, Any]]:
+def check_configuration(database_url_override: Optional[str] = None) -> Tuple[HealthStatus, str, Dict[str, Any]]:
     """Validate that required database and LLM configuration entries are present and valid."""
     from teshq.config.loader import get_llm_config
 
-    database_url = _resolve_database_url()
+    database_url = database_url_override or _resolve_database_url()
     issues: List[str] = []
 
     if not database_url:

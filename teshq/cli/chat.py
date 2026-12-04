@@ -267,7 +267,14 @@ def _load_schema_graph(engine: TeshEngine) -> Any:
         except Exception:
             pass
 
+    from teshq.config.paths import get_db_schema_path
     from teshq.core.schema_graph import SchemaGraph
+
+    db_url = getattr(engine, "_db_url", None)
+    if db_url:
+        per_db_path = get_db_schema_path(db_url).parent / "schema.json"
+        if per_db_path.exists():
+            return SchemaGraph.from_schema_file(str(per_db_path))
     return SchemaGraph.from_schema_file()
 
 
@@ -471,16 +478,11 @@ def _build_repl_toolbar(
 def _resolve_target_db(connection: Optional[str]) -> tuple[Optional[str], str]:
     """Resolve initial database URL and display name for the session."""
     try:
-        if connection:
-            from teshq.core.connection import connection_manager
-            conn_obj = connection_manager.get_named_connection(connection)
-            return conn_obj.db_url, conn_obj.name
-
-        target_url = get_db_url()
+        target_url = _resolve_db_url_from_config(connection)
         if not target_url:
-            from teshq.core.connection import connection_manager
-            target_url = connection_manager.get_named_connection(None).db_url
-        return target_url, _extract_db_name(target_url)
+            return None, ""
+        label = connection if connection else _extract_db_name(target_url)
+        return target_url, label
     except Exception:
         return None, ""
 
@@ -536,7 +538,11 @@ def _ensure_session(state: _ReplState, context: str) -> Optional[Any]:
         return state.chat_session
     try:
         from teshq.api import TeshQuery
-        client = TeshQuery(db_url=state.target_db_url, provider=state.provider_override)
+        client = TeshQuery(
+            db_url=state.target_db_url,
+            provider=state.provider_override,
+            connection_name=state.connection,
+        )
         state.chat_session = client.create_session()
         return state.chat_session
     except Exception as exc:
@@ -566,13 +572,209 @@ def _cmd_clear(_parts: List[str], state: _ReplState) -> Optional[str]:
     return None
 
 
-def _cmd_tables(_parts: List[str], state: _ReplState) -> Optional[str]:
+def _cmd_tables(parts: List[str], state: _ReplState) -> Optional[str]:
+    target_conn = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    if target_conn:
+        try:
+            from teshq.api import TeshQuery
+            temp_client = TeshQuery(provider=state.provider_override, connection_name=target_conn)
+            console.print()
+            console.print(_render_schema_tree(temp_client.engine))
+            console.print()
+        except Exception as exc:
+            print_error_card(exc, context=f"Schema Inspection ({target_conn})")
+        return None
+
     session = _ensure_session(state, context="Schema Inspection")
     if session is None:
         return None
     console.print()
     console.print(_render_schema_tree(session.client.engine))
     console.print()
+    return None
+
+
+def _cmd_dbs(_parts: List[str], state: _ReplState) -> Optional[str]:
+    from rich.table import Table
+    from teshq.cli.ui.theme import ROUNDED_BOX
+    from teshq.core.connection import connection_manager
+
+    conns = connection_manager.list_connections()
+    if not conns:
+        console.print(
+            f"  [{Colors.TEXT_TERTIARY}]No named connections configured. "
+            f"Run [bold {Colors.PRIMARY}]teshq db connection add <name> <db_url>[/bold {Colors.PRIMARY}] "
+            f"to add any number of databases.[/{Colors.TEXT_TERTIARY}]\n"
+        )
+        return None
+
+    table = Table(box=ROUNDED_BOX, border_style=Colors.BORDER_DEFAULT, expand=False)
+    table.add_column("Active", justify="center")
+    table.add_column("Name", style=f"bold {Colors.PRIMARY}")
+    table.add_column("Dialect", style=Colors.TEXT_SECONDARY)
+    table.add_column("Default", justify="center")
+    table.add_column("URL", style=Colors.TEXT_TERTIARY)
+
+    for conn in conns:
+        is_active = state.connection == conn["name"]
+        active_badge = f"[bold {Colors.SUCCESS}]● Active[/bold {Colors.SUCCESS}]" if is_active else "[dim]—[/dim]"
+        default_badge = f"[{Colors.PRIMARY}]Yes[/{Colors.PRIMARY}]" if conn.get("is_default") else "[dim]No[/dim]"
+        dialect_str = getattr(conn.get("dialect"), "value", conn.get("dialect", "SQL"))
+        table.add_row(active_badge, conn["name"], str(dialect_str), default_badge, conn.get("masked_url", "—"))
+
+    console.print()
+    console.print(table)
+    console.print(
+        f"  [{Colors.TEXT_MUTED}]Tip: Switch anytime with [bold {Colors.PRIMARY}]/use <name>[/bold {Colors.PRIMARY}]"
+        f" or federate with [bold {Colors.PRIMARY}]/cross <question>[/bold {Colors.PRIMARY}][/{Colors.TEXT_MUTED}]\n"
+    )
+    return None
+
+
+def _cmd_use(parts: List[str], state: _ReplState) -> Optional[str]:
+    if len(parts) <= 1 or not parts[1].strip():
+        active_label = state.connection or state.db_name or "default"
+        console.print(
+            f"  [{Colors.TEXT_TERTIARY}]Active connection: "
+            f"[bold {Colors.PRIMARY}]{active_label}[/bold {Colors.PRIMARY}][/{Colors.TEXT_TERTIARY}]"
+        )
+        return _cmd_dbs(parts, state)
+
+    target_name = parts[1].strip()
+    try:
+        from teshq.api import TeshQuery
+        from teshq.core.connection import connection_manager
+
+        conn = connection_manager.get_named_connection(target_name)
+        state.connection = conn.name
+        state.target_db_url = conn.db_url
+        state.last_sql = None
+        state.last_parameters = None
+        state.last_result = None
+        state.last_nl_query = None
+        state.last_error = None
+        state.db_status, state.db_type, state.llm_name, state.table_count = _get_env_summary(
+            connection=conn.name, provider_override=state.provider_override
+        )
+        state.db_name = conn.name
+        try:
+            new_client = TeshQuery(
+                db_url=conn.db_url,
+                provider=state.provider_override,
+                connection_name=conn.name,
+            )
+            state.chat_session = new_client.create_session()
+        except Exception as exc:
+            state.chat_session = None
+            console.print(
+                f"  [{Colors.WARNING}]{Icons.warn()} Switched connection, lazy session pending: {exc}[/{Colors.WARNING}]"
+            )
+
+        console.print(
+            f"  [{Colors.SUCCESS}]{Icons.check()}[/{Colors.SUCCESS}] "
+            f"Switched active database to [bold {Colors.PRIMARY}]{conn.name}[/bold {Colors.PRIMARY}] "
+            f"[dim]({state.db_type})[/dim]\n"
+        )
+        print_status_bar(
+            db_status=state.db_status,
+            db_type=state.db_type,
+            db_name=state.db_name,
+            llm_model=state.llm_name,
+            schema_tables_count=state.table_count,
+            session_queries=state.session_queries,
+        )
+        console.print()
+    except Exception as exc:
+        print_error_card(exc, context=f"Switch Database ({target_name})")
+    return None
+
+
+def _parse_cross_args(parts: List[str]) -> Tuple[List[str], str]:
+    """Parse `/cross [conn1,conn2 :: ]<question>` arguments cleanly."""
+    from teshq.core.connection import parse_connection_names
+
+    raw = " ".join(parts[1:]).strip()
+    if "::" in raw:
+        conn_part, question_part = raw.split("::", 1)
+        conn_clean = conn_part.strip()
+        if conn_clean.lower() in ("all", "*"):
+            return parse_connection_names(None, all_connections=True), question_part.strip()
+        return parse_connection_names(conn_clean), question_part.strip()
+
+    tokens = raw.split(maxsplit=1)
+    if len(tokens) == 2 and "," in tokens[0]:
+        return parse_connection_names(tokens[0]), tokens[1].strip()
+    return parse_connection_names(None, all_connections=True), raw
+
+
+def _cmd_cross(parts: List[str], state: _ReplState) -> Optional[str]:
+    raw_arg = " ".join(parts[1:]).strip()
+    if not raw_arg:
+        console.print(
+            f"  [{Colors.TEXT_TERTIARY}]Usage: /cross <question>  or  "
+            f"/cross conn1,conn2 :: <question>[/{Colors.TEXT_TERTIARY}]\n"
+        )
+        return None
+
+    try:
+        from teshq.core.connection import connection_manager
+        from teshq.core.federation import CrossDatabaseOrchestrator
+
+        target_names, nl_question = _parse_cross_args(parts)
+        if not nl_question:
+            console.print(f"  [{Colors.WARNING}]{Icons.warn()} Provide a question after connections.[/{Colors.WARNING}]\n")
+            return None
+        session = _ensure_session(state, context="Cross-Database Federation")
+        if session is None:
+            return None
+
+        orchestrator = CrossDatabaseOrchestrator(connection_manager)
+        stage_tracker = StageTracker(QUERY_STAGES, console=console)
+        with stage_tracker:
+            plan = orchestrator.synthesize_plan(
+                nl_query=nl_question,
+                engine=session.client.engine,
+                target_connections=target_names,
+                on_progress=stage_tracker.on_progress,
+            )
+            fed_res = orchestrator.execute_plan(plan, dry_run=False)
+
+        if not fed_res.success:
+            raise RuntimeError(fed_res.error or "Cross-database execution failed.")
+
+        combined_sql = "\n\n".join(f"-- [{sq.database}]\n{sq.sql}" for sq in plan.subqueries)
+        state.last_nl_query = nl_question
+        state.last_sql = combined_sql
+        state.last_parameters = {}
+        state.last_dialect = "Multi-DB"
+        state.last_error = None
+        state.session_queries += 1
+        state.session_total_time += fed_res.total_latency_ms / 1000.0
+
+        wrapped = QueryResult(
+            results=fed_res.rows,
+            query=combined_sql,
+            parameters={},
+            natural_language_query=nl_question,
+        )
+        state.last_result = wrapped
+
+        block = CommandBlock(nl_question)
+        block.set_sql(combined_sql, dialect="Multi-DB")
+        if wrapped and len(wrapped) > 0:
+            disp = wrapped.display_results
+            headers = list(disp[0].keys())
+            rows = [[r[h] for h in headers] for r in disp]
+            block.set_results(
+                render_results_table(headers=headers, rows=rows, title="Federated Results",
+                                     summary=f"Merged {len(wrapped):,} row(s) across {', '.join(target_names)}"),
+                len(wrapped),
+            )
+        block.set_metrics(total_ms=fed_res.total_latency_ms, total_tokens=0, cost_usd=0.0)
+        block.print()
+    except Exception as exc:
+        state.last_error = str(exc)
+        print_error_card(exc, context="Cross-Database Query")
     return None
 
 
@@ -635,7 +837,11 @@ def _cmd_model(parts: List[str], state: _ReplState) -> Optional[str]:
 
     try:
         from teshq.api import TeshQuery
-        new_client = TeshQuery(db_url=state.target_db_url, provider=new_provider)
+        new_client = TeshQuery(
+            db_url=state.target_db_url,
+            provider=new_provider,
+            connection_name=state.connection,
+        )
         state.chat_session = new_client.create_session()
         state.provider_override = new_provider
         _, _, state.llm_name, _ = _get_env_summary(connection=state.connection, provider_override=new_provider)
@@ -770,6 +976,14 @@ _SLASH_HANDLERS: Dict[str, Callable[[List[str], _ReplState], Optional[str]]] = {
     "/?": _cmd_help,
     "/clear": _cmd_clear,
     "/cls": _cmd_clear,
+    "/dbs": _cmd_dbs,
+    "/connections": _cmd_dbs,
+    "/conns": _cmd_dbs,
+    "/use": _cmd_use,
+    "/connect": _cmd_use,
+    "/switch": _cmd_use,
+    "/cross": _cmd_cross,
+    "/federate": _cmd_cross,
     "/tables": _cmd_tables,
     "/schema": _cmd_tables,
     "/sql": _cmd_sql,
@@ -870,7 +1084,11 @@ def _create_initial_state(
 
     try:
         from teshq.api import TeshQuery
-        state.chat_session = TeshQuery(db_url=target_db_url, provider=provider_override).create_session()
+        state.chat_session = TeshQuery(
+            db_url=target_db_url,
+            provider=provider_override,
+            connection_name=connection,
+        ).create_session()
     except Exception as exc:
         console.print(
             f"  [{Colors.WARNING}]{Icons.warn()} Engine will initialize on first query"

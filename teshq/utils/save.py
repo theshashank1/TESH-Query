@@ -1,9 +1,10 @@
+import importlib
 import os
 import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -77,6 +78,16 @@ def generate_query_slug(query_text: Optional[str], max_words: int = 4) -> str:
     return slug[:60] if slug else "query_results"
 
 
+def _format_resolved_path(resolved: Path) -> Tuple[Path, str]:
+    """Return ``(resolved_absolute_path, relative_display_path)``."""
+    abs_resolved = resolved.resolve()
+    try:
+        rel_display = str(resolved.relative_to(Path.cwd()))
+    except ValueError:
+        rel_display = str(resolved)
+    return abs_resolved, rel_display
+
+
 def resolve_output_path(
     query_text: Optional[str] = None,
     ext: str = "csv",
@@ -87,7 +98,7 @@ def resolve_output_path(
 
     Priority logic:
 
-    1. **custom_path with directories** (e.g. ``reports/q1.csv``)
+    1. **custom_path with directories** (e.g. ``reports/q1.csv`` or ``./q1.csv``)
        → honoured as-is (parent dirs created automatically).
     2. **custom_path bare filename** (e.g. ``my_report.csv``)
        → placed inside ``.teshq/outputs/my_report.csv``.
@@ -108,33 +119,69 @@ def resolve_output_path(
 
     if custom_path:
         p = Path(custom_path)
-
-        # If user gave a path with directory separators, honour it fully
-        if str(p.parent) not in (".", ""):
+        has_explicit_dir = (
+            str(p.parent) not in (".", "")
+            or custom_path.startswith("./")
+            or custom_path.startswith(".\\")
+        )
+        if has_explicit_dir:
             p.parent.mkdir(parents=True, exist_ok=True)
             return p.resolve(), str(p)
+        return _format_resolved_path(get_default_output_dir() / p)
 
-        # Bare filename → route into .teshq/outputs/
-        output_dir = get_default_output_dir()
-        resolved = output_dir / p
-        try:
-            rel_display = str(resolved.relative_to(Path.cwd()))
-        except ValueError:
-            rel_display = str(resolved)
-        return resolved.resolve(), rel_display
-
-    # No custom path → auto-generate slug + timestamp
     slug = generate_query_slug(query_text)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{slug}_{timestamp}.{ext}"
+    return _format_resolved_path(get_default_output_dir() / f"{slug}_{timestamp}.{ext}")
 
-    output_dir = get_default_output_dir()
-    resolved = output_dir / filename
+
+def _coerce_dataframe(df: Union[pd.DataFrame, Any]) -> pd.DataFrame:
+    """Coerce tabular data inputs into a Pandas DataFrame."""
+    return df if isinstance(df, pd.DataFrame) else pd.DataFrame(df)
+
+
+def _execute_file_export(
+    df: Union[pd.DataFrame, Any],
+    filename: str,
+    format_label: str,
+    writer_fn: Callable[[pd.DataFrame, str], None],
+    log_path_key: str = "file_path",
+    extra_start_ctx: Optional[Dict[str, Any]] = None,
+    extra_success_ctx: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Ensure parent dirs, save DataFrame via ``writer_fn``, set 0o600 permissions, and log."""
+    target = str(filename).strip()
+    if not target:
+        raise ValueError("Output file path cannot be empty.")
+
+    frame = _coerce_dataframe(df)
+    start_ctx: Dict[str, Any] = {log_path_key: target, "row_count": len(frame)}
+    if extra_start_ctx:
+        start_ctx.update(extra_start_ctx)
+
     try:
-        rel_display = str(resolved.relative_to(Path.cwd()))
-    except ValueError:
-        rel_display = str(resolved)
-    return resolved.resolve(), rel_display
+        logger.info(f"Saving data to {format_label}", **start_ctx)
+        parent_dir = os.path.dirname(target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        writer_fn(frame, target)
+        try:
+            os.chmod(target, 0o600)
+        except Exception:
+            pass
+
+        success_ctx = dict(start_ctx)
+        if extra_success_ctx:
+            success_ctx.update(extra_success_ctx)
+        success_ctx["file_size_bytes"] = os.path.getsize(target)
+        success_msg = (
+            "Data successfully saved to SQLite database"
+            if format_label == "SQLite"
+            else f"Data successfully saved to {format_label}"
+        )
+        logger.success(success_msg, **success_ctx)
+    except Exception as exc:
+        logger.error(f"Error saving to {format_label}", error=exc, **start_ctx)
+        raise
 
 
 def save_to_csv(df: Union[pd.DataFrame, Any], filename: str, index: bool = False, **kwargs):
@@ -147,29 +194,12 @@ def save_to_csv(df: Union[pd.DataFrame, Any], filename: str, index: bool = False
         index: Whether to write the DataFrame index as a column. Defaults to False.
         **kwargs: Additional arguments to pass to df.to_csv().
     """
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    try:
-        logger.info("Saving data to CSV", file_path=filename, row_count=len(df))
-        # Ensure directory exists if filename has a directory path
-        parent_dir = os.path.dirname(filename)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        df.to_csv(filename, index=index, **kwargs)
-        try:
-            os.chmod(filename, 0o600)
-        except Exception:
-            pass
-
-        logger.success(
-            "Data successfully saved to CSV",
-            file_path=filename,
-            row_count=len(df),
-            file_size_bytes=os.path.getsize(filename),
-        )
-    except Exception as e:
-        logger.error("Error saving to CSV", error=e, file_path=filename, row_count=len(df))
-        raise
+    _execute_file_export(
+        df,
+        filename,
+        "CSV",
+        lambda frame, target: frame.to_csv(target, index=index, **kwargs),
+    )
 
 
 def save_to_excel(df: Union[pd.DataFrame, Any], filename: str, sheet_name: str = "Sheet1", index: bool = False, **kwargs):
@@ -183,8 +213,6 @@ def save_to_excel(df: Union[pd.DataFrame, Any], filename: str, sheet_name: str =
         index: Whether to write the DataFrame index as a column. Defaults to False.
         **kwargs: Additional arguments to pass to df.to_excel().
     """
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
     try:
         import openpyxl  # noqa: F401
     except ImportError:
@@ -192,28 +220,17 @@ def save_to_excel(df: Union[pd.DataFrame, Any], filename: str, sheet_name: str =
             "Excel export requires 'openpyxl'. Install it with: pip install openpyxl"
         ) from None
 
-    try:
-        logger.info("Saving data to Excel", file_path=filename, sheet_name=sheet_name, row_count=len(df))
-        # Ensure directory exists if filename has a directory path
-        parent_dir = os.path.dirname(filename)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        df.to_excel(filename, sheet_name=sheet_name, index=index, **kwargs)
-        try:
-            os.chmod(filename, 0o600)
-        except Exception:
-            pass
+    _execute_file_export(
+        df,
+        filename,
+        "Excel",
+        lambda frame, target: frame.to_excel(target, sheet_name=sheet_name, index=index, **kwargs),
+        extra_start_ctx={"sheet_name": sheet_name},
+    )
 
-        logger.success(
-            "Data successfully saved to Excel",
-            file_path=filename,
-            sheet_name=sheet_name,
-            row_count=len(df),
-            file_size_bytes=os.path.getsize(filename),
-        )
-    except Exception as e:
-        logger.error("Error saving to Excel", error=e, file_path=filename, sheet_name=sheet_name, row_count=len(df))
-        raise
+
+_SQLITE_TABLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_VALID_SQLITE_IF_EXISTS = frozenset({"fail", "replace", "append"})
 
 
 def save_to_sqlite(
@@ -234,45 +251,51 @@ def save_to_sqlite(
         index: Whether to write the DataFrame index as a column. Defaults to False.
         **kwargs: Additional arguments to pass to df.to_sql().
     """
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    try:
-        logger.info("Saving data to SQLite", db_file_path=db_path, table_name=table_name, row_count=len(df))
-        # Ensure the directory for the database file exists
-        db_dir = os.path.dirname(db_path)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
+    if not _SQLITE_TABLE_NAME_RE.match(table_name or ""):
+        raise ValueError(
+            f"Unsafe table name '{table_name}'. "
+            "Use only letters, digits, and underscores, starting with a letter or underscore."
+        )
+    if if_exists not in _VALID_SQLITE_IF_EXISTS:
+        raise ValueError(f"Invalid if_exists '{if_exists}'. Choose one of: fail, replace, append.")
 
-        conn = sqlite3.connect(db_path)
+    def _write_sqlite(frame: pd.DataFrame, target: str) -> None:
+        conn = sqlite3.connect(target)
         try:
             with conn:
-                # Validate table_name against a safe SQL identifier pattern
-                import re as _re
-                if not _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
-                    raise ValueError(
-                        f"Unsafe table name '{table_name}'. "
-                        "Use only letters, digits, and underscores, starting with a letter or underscore."
-                    )
-                df.to_sql(table_name, conn, if_exists=if_exists, index=index, **kwargs)
+                frame.to_sql(table_name, conn, if_exists=if_exists, index=index, **kwargs)
         finally:
             conn.close()
 
-        try:
-            os.chmod(db_path, 0o600)
-        except Exception:
-            pass
+    _execute_file_export(
+        df,
+        db_path,
+        "SQLite",
+        _write_sqlite,
+        log_path_key="db_file_path",
+        extra_start_ctx={"table_name": table_name},
+        extra_success_ctx={"if_exists": if_exists},
+    )
 
-        logger.success(
-            "Data successfully saved to SQLite database",
-            db_file_path=db_path,
-            table_name=table_name,
-            row_count=len(df),
-            if_exists=if_exists,
-            file_size_bytes=os.path.getsize(db_path),
-        )
-    except Exception as e:
-        logger.error("Error saving to SQLite", error=e, db_file_path=db_path, table_name=table_name, row_count=len(df))
-        raise
+
+def _write_parquet_with_fallback(df: pd.DataFrame, filename: str, index: bool, **kwargs) -> None:
+    """Write ``df`` to Parquet via pandas or DuckDB native fallback."""
+    try:
+        df.to_parquet(filename, index=index, **kwargs)
+        return
+    except Exception as primary_err:
+        con = None
+        try:
+            duckdb = importlib.import_module("duckdb")
+            con = duckdb.connect()
+            con.register("df_tmp", df)
+            safe_filename = str(filename).replace("'", "''")
+            con.execute(f"COPY df_tmp TO '{safe_filename}' (FORMAT PARQUET)")
+        except Exception:
+            raise primary_err
+        finally:
+            if con is not None:
+                con.close()
 
 
 def save_to_parquet(df: Union[pd.DataFrame, Any], filename: str, index: bool = False, **kwargs):
@@ -285,43 +308,12 @@ def save_to_parquet(df: Union[pd.DataFrame, Any], filename: str, index: bool = F
         index: Whether to write the DataFrame index as a column. Defaults to False.
         **kwargs: Additional arguments to pass to df.to_parquet().
     """
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    try:
-        logger.info("Saving data to Parquet", file_path=filename, row_count=len(df))
-        parent_dir = os.path.dirname(filename)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        try:
-            df.to_parquet(filename, index=index, **kwargs)
-        except Exception as err:
-            # Fallback to DuckDB native COPY if pyarrow engine in pandas is missing
-            con = None
-            try:
-                import duckdb
-                con = duckdb.connect()
-                con.register("df_tmp", df)
-                safe_filename = str(filename).replace("'", "''")
-                con.execute(f"COPY df_tmp TO '{safe_filename}' (FORMAT PARQUET)")
-            except Exception:
-                raise err
-            finally:
-                if con is not None:
-                    con.close()
-        try:
-            os.chmod(filename, 0o600)
-        except Exception:
-            pass
-
-        logger.success(
-            "Data successfully saved to Parquet",
-            file_path=filename,
-            row_count=len(df),
-            file_size_bytes=os.path.getsize(filename),
-        )
-    except Exception as e:
-        logger.error("Error saving to Parquet", error=e, file_path=filename, row_count=len(df))
-        raise
+    _execute_file_export(
+        df,
+        filename,
+        "Parquet",
+        lambda frame, target: _write_parquet_with_fallback(frame, target, index=index, **kwargs),
+    )
 
 
 def save_to_jsonl(df: Union[pd.DataFrame, Any], filename: str, orient: str = "records", **kwargs):
@@ -334,25 +326,9 @@ def save_to_jsonl(df: Union[pd.DataFrame, Any], filename: str, orient: str = "re
         orient: Format of JSON lines. Defaults to "records".
         **kwargs: Additional arguments to pass to df.to_json().
     """
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
-    try:
-        logger.info("Saving data to JSON Lines", file_path=filename, row_count=len(df))
-        parent_dir = os.path.dirname(filename)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        df.to_json(filename, orient=orient, lines=True, **kwargs)
-        try:
-            os.chmod(filename, 0o600)
-        except Exception:
-            pass
-
-        logger.success(
-            "Data successfully saved to JSON Lines",
-            file_path=filename,
-            row_count=len(df),
-            file_size_bytes=os.path.getsize(filename),
-        )
-    except Exception as e:
-        logger.error("Error saving to JSON Lines", error=e, file_path=filename, row_count=len(df))
-        raise
+    _execute_file_export(
+        df,
+        filename,
+        "JSON Lines",
+        lambda frame, target: frame.to_json(target, orient=orient, lines=True, **kwargs),
+    )

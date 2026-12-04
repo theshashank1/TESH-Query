@@ -19,8 +19,11 @@ from teshq.cli.ui.theme import Colors, Icons, ROUNDED_BOX, console
 # ── Slash command registry ────────────────────────────────────────────────────
 
 SLASH_COMMANDS: List[Tuple[str, str]] = [
-    ("/tables",             "Explore database schema tree"),
-    ("/schema [name]",      "Inspect columns and foreign keys"),
+    ("/dbs",                "List configured database connections"),
+    ("/use <name>",         "Switch active database connection"),
+    ("/cross <question>",   "Federate query across multiple databases"),
+    ("/tables [conn]",      "Explore database schema tree"),
+    ("/schema [conn]",      "Inspect columns and foreign keys"),
     ("/sql",                "Show last generated SQL"),
     ("/copy [sql|results]", "Copy SQL or results to clipboard"),
     ("/rerun",              "Rerun last query"),

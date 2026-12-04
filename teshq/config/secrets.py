@@ -8,6 +8,7 @@ The file is created with 0o600 permissions (owner read/write only).
 """
 
 import os
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -64,6 +65,7 @@ def _write_env_file(path: Path, data: Dict[str, str]) -> None:
     import tempfile
 
     ensure_teshq_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
     content = "".join(f"{k}={v}\n" for k, v in data.items())
     fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.", text=False)
     try:
@@ -75,11 +77,8 @@ def _write_env_file(path: Path, data: Dict[str, str]) -> None:
             os.close(fd)
         os.replace(temp_path, path)
     except Exception:
-        if os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+        with suppress(OSError):
+            Path(temp_path).unlink(missing_ok=True)
         raise
 
 
@@ -109,6 +108,35 @@ def load_secrets() -> Dict[str, str]:
     return secrets
 
 
+def _apply_secret_updates(existing: Dict[str, str], data: Dict[str, Optional[str]]) -> None:
+    """Update or remove allowed secret entries inside ``existing`` in place."""
+    for key, value in data.items():
+        if not _is_allowed_secret_key(key):
+            continue
+        if value is None:
+            existing.pop(key, None)
+        else:
+            existing[key] = str(value)
+
+
+def _sync_secrets_environ(data: Dict[str, Optional[str]]) -> None:
+    """Propagate persisted secret additions/deletions to ``os.environ``."""
+    for key, value in data.items():
+        if not _is_allowed_secret_key(key):
+            continue
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(value)
+
+
+def _invalidate_settings_cache() -> None:
+    """Clear the cached Settings instance after secret mutations."""
+    with suppress(Exception):
+        import teshq.config.settings as settings_mod
+        settings_mod._settings_cache = None
+
+
 def save_secrets(data: Dict[str, Optional[str]]) -> bool:
     """
     Persist the allowed secret keys to the local secrets file (~/.teshq/.teshq.env).
@@ -124,28 +152,10 @@ def save_secrets(data: Dict[str, Optional[str]]) -> bool:
     """
     try:
         existing = _read_env_file(SECRETS_FILE)
-
-        for key, value in data.items():
-            if not _is_allowed_secret_key(key):
-                continue
-            if value is None:
-                existing.pop(key, None)
-            else:
-                existing[key] = str(value)
-
+        _apply_secret_updates(existing, data)
         _write_env_file(SECRETS_FILE, existing)
-        for key, value in data.items():
-            if not _is_allowed_secret_key(key):
-                continue
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = str(value)
-        try:
-            import teshq.config.settings as settings_mod
-            settings_mod._settings_cache = None
-        except Exception:
-            pass
+        _sync_secrets_environ(data)
+        _invalidate_settings_cache()
         return True
     except OSError as exc:
         # Avoid crashing the CLI; caller can surface the error

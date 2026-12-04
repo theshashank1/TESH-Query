@@ -349,3 +349,209 @@ def test_introspect_cli_flags_summary_json_and_cache_isolation(tmp_path, monkeyp
     # 4. Conflicting --db-url and --connection exits with code 1
     res_conflict = runner.invoke(main_app, ["introspect", "--db-url", f"sqlite:///{other_db}", "-c", "ecommerce"])
     assert res_conflict.exit_code == 1
+
+
+def test_query_event_to_sse_handles_string_and_enum_event_type():
+    from teshq.events import CancellationToken, EventType, QueryCancelledError, QueryEvent
+
+    evt_enum = QueryEvent(event_type=EventType.PLAN_READY, stage="planning", message="ready")
+    assert evt_enum.to_sse().startswith("event: plan_ready\ndata: ")
+
+    evt_raw = QueryEvent(event_type="custom_stage", stage="custom", message="ok")
+    sse = evt_raw.to_sse()
+    assert sse.startswith("event: custom_stage\ndata: ")
+    assert '"event_type": "custom_stage"' in sse
+
+    token = CancellationToken()
+    token.cancel("user aborted")
+    assert token.is_cancelled is True
+    assert token.reason == "user aborted"
+    try:
+        token.check_cancelled()
+        raise AssertionError("Expected QueryCancelledError")
+    except QueryCancelledError as exc:
+        assert "user aborted" in str(exc)
+
+
+def test_save_config_deletes_none_keys_and_creates_nested_parents(tmp_path, monkeypatch):
+    import yaml
+    from teshq.config import loader as loader_mod
+    from teshq.config import secrets as secrets_mod
+    from teshq.config import settings as settings_mod
+
+    nested_dir = tmp_path / "custom" / "nested"
+    cfg_file = nested_dir / "config.yaml"
+    env_file = nested_dir / ".env"
+
+    monkeypatch.setattr(settings_mod, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(settings_mod, "SECRETS_FILE", env_file)
+    monkeypatch.setattr(secrets_mod, "SECRETS_FILE", env_file)
+    monkeypatch.setattr(settings_mod, "ensure_teshq_dir", lambda: tmp_path)
+    monkeypatch.setattr(secrets_mod, "ensure_teshq_dir", lambda: tmp_path)
+    monkeypatch.delenv("SUBSCRIBER_EMAIL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    assert loader_mod.save_config({"SUBSCRIBER_EMAIL": "u@example.com", "SUBSCRIBER_ID": "sub-1", "GEMINI_API_KEY": "k1"})
+    data = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    assert data["SUBSCRIBER_EMAIL"] == "u@example.com"
+    assert "GEMINI_API_KEY=k1" in env_file.read_text(encoding="utf-8")
+
+    # Passing None clears entries from config.yaml and .env instead of no-oping
+    assert loader_mod.save_config({"SUBSCRIBER_EMAIL": None, "SUBSCRIBER_ID": None, "GEMINI_API_KEY": None})
+    cleared_data = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    assert "SUBSCRIBER_EMAIL" not in cleared_data
+    assert "SUBSCRIBER_ID" not in cleared_data
+    assert "GEMINI_API_KEY=" not in env_file.read_text(encoding="utf-8")
+
+
+def test_teshquery_save_configuration_skips_none_fields(tmp_path, monkeypatch):
+    from teshq.api import TeshQuery
+    from teshq.config import loader as loader_mod
+    from teshq.config import secrets as secrets_mod
+    from teshq.config import settings as settings_mod
+
+    env_file = tmp_path / ".env"
+    cfg_file = tmp_path / "config.yaml"
+    monkeypatch.setattr(settings_mod, "SECRETS_FILE", env_file)
+    monkeypatch.setattr(settings_mod, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(secrets_mod, "SECRETS_FILE", env_file)
+    monkeypatch.setattr(settings_mod, "ensure_teshq_dir", lambda: tmp_path)
+    monkeypatch.setattr(secrets_mod, "ensure_teshq_dir", lambda: tmp_path)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///existing.db")
+
+    assert loader_mod.save_config({"DATABASE_URL": "sqlite:///existing.db"})
+    client = TeshQuery(db_url="sqlite:///existing.db", gemini_api_key="g-key")
+    client.db_url = None
+    assert client.save_configuration() is True
+    assert "DATABASE_URL=sqlite:///existing.db" in env_file.read_text(encoding="utf-8")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+
+def test_local_llm_ignores_column_names_inside_string_literals():
+    schema = (
+        "TABLE orders (id INTEGER PRIMARY KEY, status TEXT)\n"
+        "TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER, quantity INTEGER)\n"
+        "JOINS:\n"
+        "items.order_id → orders.id"
+    )
+    runtime = MagicMock()
+    runtime.generate.return_value = GenerationResult(
+        text="SELECT id FROM orders WHERE status = 'quantity'",
+        prompt_tokens=10,
+        completion_tokens=8,
+        total_tokens=18,
+        latency_ms=5.0,
+    )
+    client = LocalLLMClient(runtime=runtime, config=MagicMock(), db_url="sqlite:///local.db")
+    plan = QueryPlan(tables=["orders"], filters=["status = 'quantity'"], aggregations=[], joins_needed=[])
+    res = client.generate_sql("orders with status quantity", schema, plan)
+    assert "JOIN items" not in res.query
+
+
+def test_query_result_to_parquet_delegates_to_save_to_parquet(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_save_parquet(df, filename, index=False, **kwargs):
+        captured["df"] = df
+        captured["filename"] = filename
+        captured["index"] = index
+        captured["kwargs"] = kwargs
+
+    import teshq.utils.save as save_mod
+
+    monkeypatch.setattr(save_mod, "save_to_parquet", fake_save_parquet)
+    target = tmp_path / "sub" / "out.parquet"
+    returned = QueryResult([{"id": 1}], "SELECT 1").to_parquet(target, compression="snappy")
+    assert returned == str(target)
+    assert captured["filename"] == str(target)
+    assert captured["index"] is False
+    assert captured["kwargs"] == {"compression": "snappy"}
+
+
+def test_add_logging_option_preserves_wrapped_metadata():
+    from teshq.cli.logging import add_logging_option
+
+    @add_logging_option
+    def sample_cmd(name: str, _cli_logger=None) -> str:
+        """Sample command docstring."""
+        return f"hi {name}"
+
+    assert sample_cmd.__name__ == "sample_cmd"
+    assert sample_cmd.__doc__ == "Sample command docstring."
+    assert hasattr(sample_cmd, "__wrapped__")
+    assert sample_cmd(name="tesh") == "hi tesh"
+
+
+def test_bench_compare_handles_runner_error_and_escapes_local_extra(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from typer.testing import CliRunner
+    import teshq.cli.bench as bench_mod
+
+    monkeypatch.setattr(
+        bench_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            database_url=f"sqlite:///{tmp_path / 'b.db'}",
+            azure_openai_api_key=None,
+            gemini_api_key="k",
+        ),
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "_detect_local_and_cloud_backends",
+        lambda s: (False, "missing pip install teshq\\[local]", "google"),
+    )
+    monkeypatch.setattr(bench_mod, "BenchmarkRunner", MagicMock(side_effect=OSError("bad questions path")))
+
+    runner = CliRunner()
+    res_cmp = runner.invoke(bench_mod.app, ["compare", "--db-url", f"sqlite:///{tmp_path / 'b.db'}"])
+    assert res_cmp.exit_code == 1
+    assert "teshq[local]" in res_cmp.output
+    assert "Failed to initialize cloud benchmark runner" in res_cmp.output
+
+    res_bad_prov = runner.invoke(bench_mod.app, ["run", "--provider", "invalid-prov"])
+    assert res_bad_prov.exit_code == 1
+    assert "Invalid --provider" in res_bad_prov.output
+
+
+def test_local_status_ignores_directory_model_path_and_handles_json_error(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from typer.testing import CliRunner
+    import teshq.cli.local as local_mod
+
+    model_dir = tmp_path / "models_dir"
+    model_dir.mkdir()
+    monkeypatch.setattr(local_mod, "_is_llama_cpp_installed", lambda: False)
+    monkeypatch.setattr(local_mod, "_list_installed_local_models", lambda: [])
+    monkeypatch.setattr(local_mod, "get_settings", lambda: SimpleNamespace(local_model_path=str(model_dir)))
+
+    runner = CliRunner()
+    res = runner.invoke(local_mod.app, ["status", "--json"])
+    assert res.exit_code == 0
+    parsed = json.loads(res.stdout)
+    assert parsed["configured_model"]["exists"] is False
+
+    monkeypatch.setattr(local_mod, "detect_hardware", MagicMock(side_effect=RuntimeError("hw fail")))
+    res_err = runner.invoke(local_mod.app, ["status", "--json"])
+    assert res_err.exit_code == 1
+    assert json.loads(res_err.stdout) == {"error": "hw fail"}
+
+
+def test_save_to_sqlite_validates_before_creating_file_and_honors_dot_slash(tmp_path, monkeypatch):
+    import pytest
+    from teshq.utils.save import resolve_output_path, save_to_sqlite
+
+    monkeypatch.chdir(tmp_path)
+    resolved_dot, _ = resolve_output_path(query_text="q", ext="csv", custom_path="./local_out.csv")
+    assert resolved_dot == (tmp_path / "local_out.csv").resolve()
+
+    bad_db = tmp_path / "nested" / "should_not_exist.sqlite"
+    with pytest.raises(ValueError, match="Unsafe table name"):
+        save_to_sqlite(pd.DataFrame({"id": [1]}), db_path=str(bad_db), table_name="users; DROP TABLE x")
+    assert not bad_db.exists()
+
+    with pytest.raises(ValueError, match="Invalid if_exists"):
+        save_to_sqlite(pd.DataFrame({"id": [1]}), db_path=str(bad_db), table_name="users", if_exists="drop")
+    assert not bad_db.exists()

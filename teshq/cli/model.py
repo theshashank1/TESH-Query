@@ -150,6 +150,30 @@ def list_models(
         raise typer.Exit(1)
 
 
+def _confirm_model_compatibility(manager: ModelManager, name: str, force: bool) -> None:
+    """Warn on resource constraints for registry models and abort if the user declines."""
+    if name not in REGISTRY or force:
+        return
+    is_compat, warn_msg = manager.check_compatibility(name)
+    if is_compat:
+        return
+    console.print(f"\n[bold {Colors.WARNING}]{Icons.warn()} Resource Notice[/bold {Colors.WARNING}]")
+    console.print(f"[{Colors.TEXT_SECONDARY}]{warn_msg}[/{Colors.TEXT_SECONDARY}]\n")
+    try:
+        proceed = Confirm.ask(
+            f"[{Colors.WARNING}]Do you still want to proceed with downloading the model?[/{Colors.WARNING}]",
+            default=False,
+        )
+    except KeyboardInterrupt:
+        console.print(f"\n[{Colors.TEXT_MUTED}]Download cancelled.[/{Colors.TEXT_MUTED}]")
+        raise typer.Exit(0)
+    if not proceed:
+        warning("Download cancelled by user.")
+        raise typer.Exit(0)
+    console.print()
+    warning("Proceeding with download. Note: high RAM usage may slow down background tasks.")
+
+
 @app.command(name="pull")
 def pull_model(
     name: str = typer.Argument(
@@ -174,33 +198,9 @@ def pull_model(
     Download a GGUF model from Hugging Face.
     """
     print_header(f"Downloading Model: {name}", level=2)
-
     manager = ModelManager()
+    _confirm_model_compatibility(manager, name, force)
 
-    # 1. Compatibility check for registry models
-    if name in REGISTRY and not force:
-        is_compat, warn_msg = manager.check_compatibility(name)
-        if not is_compat:
-            console.print(f"\n[bold {Colors.WARNING}]{Icons.warn()} Resource Notice[/bold {Colors.WARNING}]")
-            console.print(f"[{Colors.TEXT_SECONDARY}]{warn_msg}[/{Colors.TEXT_SECONDARY}]\n")
-
-            try:
-                proceed = Confirm.ask(
-                    f"[{Colors.WARNING}]Do you still want to proceed with downloading the model?[/{Colors.WARNING}]",
-                    default=False,
-                )
-            except KeyboardInterrupt:
-                console.print(f"\n[{Colors.TEXT_MUTED}]Download cancelled.[/{Colors.TEXT_MUTED}]")
-                raise typer.Exit(0)
-
-            if not proceed:
-                warning("Download cancelled by user.")
-                raise typer.Exit(0)
-
-            console.print()
-            warning("Proceeding with download. Note: high RAM usage may slow down background tasks.")
-
-    # 2. Download with Rich progress bar
     try:
         progress = Progress(
             TextColumn("[bold blue]{task.description}"),
@@ -209,7 +209,6 @@ def pull_model(
             TransferSpeedColumn(),
             TimeRemainingColumn(),
         )
-
         with progress:
             task_id = progress.add_task("Downloading GGUF model...", total=100)
 
@@ -223,7 +222,6 @@ def pull_model(
         tip("To use this model, configure TESHQ:")
         cmd_hint = f'teshq config --local-model-path "{local_path}" --llm-provider local'
         console.print(f"  [bold {Colors.PRIMARY}]{cmd_hint}[/bold {Colors.PRIMARY}]\n")
-
     except typer.Exit:
         raise
     except KeyboardInterrupt:

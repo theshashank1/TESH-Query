@@ -6,12 +6,13 @@ instead of cluttering the terminal, with support for configuration-based
 default behavior.
 """
 
-import os
-import logging
-from pathlib import Path
-from typing import Optional, Dict, Any
-from datetime import datetime
 import json
+import logging
+import os
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 from teshq.config.loader import get_config
 from teshq.utils.logging import logger
@@ -257,6 +258,7 @@ class CLILogger:
 
 def add_logging_option(func):
     """Decorator to add --log option to CLI commands."""
+    @wraps(func)
     def wrapper(*args, **kwargs):
 
         # Extract log parameter if present
@@ -308,10 +310,6 @@ def add_logging_option(func):
         finally:
             # Cleanup
             cli_logger.cleanup()
-
-    # Preserve function metadata
-    wrapper.__name__ = func.__name__
-    wrapper.__doc__ = func.__doc__
 
     # Add log parameter to function signature
     import inspect

@@ -41,6 +41,12 @@ class JoinEdge(BaseModel):
     right_column: str
 
 
+_FALLBACK_BUDGET_COL_HINTS = (
+    "name", "status", "date", "created", "type", "amount",
+    "total", "price", "quantity", "cost", "count",
+)
+
+
 class SchemaGraph(BaseModel):
     """Relational graph representation of a database schema."""
 
@@ -105,6 +111,22 @@ class SchemaGraph(BaseModel):
         summary = cls._build_summary(tables, joins)
         return cls(tables=tables, joins=joins, summary=summary, dialect=dialect)
 
+    @staticmethod
+    def _resolve_schema_file_path(path: Optional[str]):
+        """Locate the first existing schema file from explicit path, DB dir, or cwd."""
+        from pathlib import Path
+        from teshq.config.loader import get_database_url
+        from teshq.config.paths import SCHEMA_DIR, get_db_schema_path
+
+        if path:
+            return Path(path)
+        candidates = []
+        db_url = get_database_url()
+        if db_url:
+            candidates.append(get_db_schema_path(db_url).parent / "schema.json")
+        candidates.extend([SCHEMA_DIR / "schema.json", Path("schema.json")])
+        return next((candidate for candidate in candidates if candidate.exists()), None)
+
     @classmethod
     def from_schema_file(cls, path: Optional[str] = None) -> "SchemaGraph":
         """
@@ -112,40 +134,16 @@ class SchemaGraph(BaseModel):
         Searches path, then database schema path, then default SCHEMA_DIR.
         """
         import json
-        from pathlib import Path
-        from teshq.config.paths import SCHEMA_DIR, get_db_schema_path
-        from teshq.config.loader import get_database_url
 
-        target_path: Optional[Path] = None
-        if path:
-            target_path = Path(path)
-        else:
-            db_url = get_database_url()
-            candidates = []
-            if db_url:
-                candidates.append(get_db_schema_path(db_url).parent / "schema.json")
-            candidates.append(SCHEMA_DIR / "schema.json")
-            candidates.append(Path("schema.json"))
-
-            for c in candidates:
-                if c.exists():
-                    target_path = c
-                    break
-
+        target_path = cls._resolve_schema_file_path(path)
         if not target_path or not target_path.exists():
             return cls(tables={}, joins=[], summary="")
 
-        if target_path.suffix.lower() != ".json":
-            try:
-                content = target_path.read_text(encoding="utf-8")
-                return cls.from_text(content)
-            except Exception:
-                return cls(tables={}, joins=[], summary="")
-
         try:
-            with open(target_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return cls.from_introspected(data)
+            if target_path.suffix.lower() != ".json":
+                return cls.from_text(target_path.read_text(encoding="utf-8"))
+            with open(target_path, "r", encoding="utf-8") as fh:
+                return cls.from_introspected(json.load(fh))
         except Exception:
             return cls(tables={}, joins=[], summary="")
 
@@ -275,6 +273,52 @@ class SchemaGraph(BaseModel):
 
         return "\n".join(lines)
 
+    @staticmethod
+    def _select_level2_col(col_desc: str, query_words: Set[str]) -> Optional[str]:
+        """Keep PK/FK descriptors and columns relevant to ``query_words`` (or common metrics)."""
+        col_name = col_desc.split()[0]
+        if " PK" in col_desc or " FK→" in col_desc:
+            return col_desc
+        if query_words:
+            if set(col_name.lower().split("_")) & query_words:
+                return col_name
+            return None
+        if any(hint in col_name.lower() for hint in _FALLBACK_BUDGET_COL_HINTS):
+            return col_name
+        return None
+
+    def _render_budget_compressed(
+        self,
+        table_names: List[str],
+        select_col_fn,
+        fallback_first_col: bool = False,
+    ) -> str:
+        """Render ``table_names`` and relevant JOIN lines using ``select_col_fn`` per column."""
+        lines: List[str] = []
+        for table_name in table_names:
+            raw_cols = self.tables.get(table_name)
+            if raw_cols is None:
+                continue
+            compact_cols = [
+                formatted for col_desc in raw_cols
+                if col_desc and col_desc.strip()
+                and (formatted := select_col_fn(col_desc)) is not None
+            ]
+            if fallback_first_col and not compact_cols and raw_cols:
+                compact_cols = [raw_cols[0]]
+            lines.append(f"TABLE {table_name}({', '.join(compact_cols)})")
+
+        relevant_joins = [
+            j for j in self.joins if j.left_table in table_names and j.right_table in table_names
+        ]
+        if relevant_joins:
+            lines.extend(["", "JOINS:"])
+            lines.extend(
+                f"{edge.left_table}.{edge.left_column} → {edge.right_table}.{edge.right_column}"
+                for edge in relevant_joins
+            )
+        return "\n".join(lines)
+
     def compressed_schema_within_budget(
         self,
         table_names: List[str],
@@ -295,75 +339,19 @@ class SchemaGraph(BaseModel):
         if len(schema_str) // 4 <= max_tokens:
             return schema_str
 
-        # Level 1 compression: keep ALL column names but strip data types (retain PK and FK markers)
-        lines: List[str] = []
-        for table_name in table_names:
-            if table_name in self.tables:
-                compact_cols = []
-                for col_desc in self.tables[table_name]:
-                    if not col_desc or not col_desc.strip():
-                        continue
-                    if " PK" in col_desc or " FK→" in col_desc:
-                        compact_cols.append(col_desc)
-                    else:
-                        col_name = col_desc.split()[0]
-                        compact_cols.append(col_name)
-                cols_str = ", ".join(compact_cols)
-                lines.append(f"TABLE {table_name}({cols_str})")
-
-        relevant_joins = [
-            j for j in self.joins if j.left_table in table_names and j.right_table in table_names
-        ]
-        if relevant_joins:
-            lines.append("")
-            lines.append("JOINS:")
-            for edge in relevant_joins:
-                lines.append(f"{edge.left_table}.{edge.left_column} → {edge.right_table}.{edge.right_column}")
-
-        level1_str = "\n".join(lines)
+        level1_str = self._render_budget_compressed(
+            table_names,
+            lambda col_desc: col_desc if (" PK" in col_desc or " FK→" in col_desc) else col_desc.split()[0],
+        )
         if len(level1_str) // 4 <= max_tokens:
             return level1_str
 
-        # Level 2 compression (severe over-budget): keep PK, FK, and columns relevant to the query
-        # Dynamic: instead of hardcoded business column names, keep columns whose name
-        # tokens overlap with the user's query words (schema-agnostic)
         _query_words = query_words or set()
-        lines = []
-        for table_name in table_names:
-            if table_name in self.tables:
-                filtered_cols = []
-                for col_desc in self.tables[table_name]:
-                    if not col_desc or not col_desc.strip():
-                        continue
-                    col_name = col_desc.split()[0]
-                    if " PK" in col_desc or " FK→" in col_desc:
-                        filtered_cols.append(col_desc)
-                    elif _query_words:
-                        # Keep if any token in the column name matches a query word
-                        col_tokens = set(col_name.lower().split("_"))
-                        if col_tokens & _query_words:
-                            filtered_cols.append(col_name)
-                    else:
-                        # Fallback when no query words: keep columns with common
-                        # analytical patterns (names, dates, statuses, amounts)
-                        cl = col_name.lower()
-                        if any(x in cl for x in [
-                            "name", "status", "date", "created", "type", "amount",
-                            "total", "price", "quantity", "cost", "count",
-                        ]):
-                            filtered_cols.append(col_name)
-                if not filtered_cols and self.tables[table_name]:
-                    filtered_cols = [self.tables[table_name][0]]
-                cols_str = ", ".join(filtered_cols)
-                lines.append(f"TABLE {table_name}({cols_str})")
-
-        if relevant_joins:
-            lines.append("")
-            lines.append("JOINS:")
-            for edge in relevant_joins:
-                lines.append(f"{edge.left_table}.{edge.left_column} → {edge.right_table}.{edge.right_column}")
-
-        return "\n".join(lines)
+        return self._render_budget_compressed(
+            table_names,
+            lambda col_desc: self._select_level2_col(col_desc, _query_words),
+            fallback_first_col=True,
+        )
 
     def neighbors(self, table_name: str) -> List[str]:
         """Return all tables directly FK-connected to the given table."""

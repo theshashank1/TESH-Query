@@ -35,6 +35,117 @@ def analytics_default(ctx: typer.Context):
         show_summary(as_json=False)
 
 
+def _render_analytics_overview_panel(summary: dict) -> None:
+    """Render the top-level local KPI analytics panel."""
+    if summary.get("first_seen") and summary.get("last_seen"):
+        dates = (
+            f"[bold {Colors.PRIMARY}]{summary['first_seen']}[/bold {Colors.PRIMARY}] to "
+            f"[bold {Colors.PRIMARY}]{summary['last_seen']}[/bold {Colors.PRIMARY}]"
+        )
+    else:
+        dates = f"[{Colors.TEXT_MUTED}]No recorded activity yet[/{Colors.TEXT_MUTED}]"
+
+    total_queries = summary.get("total_queries", 0)
+    successful_queries = summary.get("successful_queries", 0)
+    failed_queries = summary.get("failed_queries", 0)
+    total_tokens = summary.get("total_tokens", 0)
+    prompt_tokens = summary.get("prompt_tokens", 0)
+    completion_tokens = summary.get("completion_tokens", 0)
+    cost_usd = summary.get("estimated_cost_usd", 0.0)
+    avg_latency = summary.get("avg_latency_ms", 0.0)
+    total_commands = summary.get("total_commands", 0)
+    success_pct = (successful_queries / total_queries * 100) if total_queries > 0 else 0.0
+
+    kpi_table = Table.grid(padding=(0, 3))
+    for _ in range(4):
+        kpi_table.add_column()
+    kpi_table.add_row(
+        Text("Total Queries:", style=f"bold {Colors.TEXT_MUTED}"),
+        Text("Tokens Consumed:", style=f"bold {Colors.TEXT_MUTED}"),
+        Text("Estimated Cost:", style=f"bold {Colors.TEXT_MUTED}"),
+        Text("Avg Latency:", style=f"bold {Colors.TEXT_MUTED}"),
+    )
+    kpi_table.add_row(
+        Text(f"{total_queries:,}", style=f"bold {Colors.TEXT_PRIMARY}"),
+        Text(f"{total_tokens:,}", style=f"bold {Colors.AI_ACCENT}"),
+        Text(f"${cost_usd:.4f}", style=f"bold {Colors.WARNING}"),
+        Text(f"{avg_latency:.1f} ms", style=f"bold {Colors.PRIMARY}"),
+    )
+    success_style = Colors.SUCCESS if success_pct >= 90 else Colors.WARNING
+    ok_err_str = (
+        f"[{success_style}]{successful_queries:,} ok[/{success_style}] [dim]·[/dim] "
+        f"[{Colors.ERROR}]{failed_queries:,} err[/{Colors.ERROR}]"
+    )
+    kpi_table.add_row(
+        Text.from_markup(ok_err_str),
+        Text.from_markup(f"[dim]{prompt_tokens:,} in · {completion_tokens:,} out[/dim]"),
+        Text.from_markup(f"[dim]{total_commands:,} CLI runs[/dim]"),
+        Text.from_markup(f"[{success_style}]{success_pct:.1f}% success[/{success_style}]"),
+    )
+    period_line = Text()
+    period_line.append(f"  {Icons.time()} Activity: ", style=f"{Colors.TEXT_MUTED}")
+    period_line.append_text(Text.from_markup(dates))
+
+    console.print(
+        Panel(
+            Group(period_line, Text(""), kpi_table),
+            title=f"[bold {Colors.PRIMARY}]⟡ Local Usage & Token Analytics[/bold {Colors.PRIMARY}]",
+            box=ROUNDED_BOX,
+            border_style=Colors.BORDER_DEFAULT,
+            padding=(1, 2),
+            expand=False,
+        )
+    )
+    console.print()
+
+
+def _render_provider_breakdown(breakdown: dict) -> None:
+    """Render provider share distribution table when metrics exist."""
+    if not breakdown:
+        return
+    table = Table(
+        box=ROUNDED_BOX,
+        border_style=Colors.BORDER_SUBTLE,
+        header_style=f"bold {Colors.PRIMARY}",
+        title=f"[{Colors.TEXT_TERTIARY}]AI Provider Distribution[/{Colors.TEXT_TERTIARY}]",
+        title_justify="left",
+        expand=False,
+    )
+    table.add_column("Provider", style=f"bold {Colors.TEXT_PRIMARY}")
+    table.add_column("Queries", justify="right", style=Colors.AI_ACCENT)
+    table.add_column("Share", justify="right", style=Colors.TEXT_SECONDARY)
+    table.add_column("Distribution", width=14)
+    total = sum(breakdown.values()) or 1
+    for prov, count in breakdown.items():
+        share = count / total
+        bar_len = int(share * 10)
+        bar = f"[{Colors.PRIMARY}]{'█' * bar_len}[/{Colors.PRIMARY}][dim]{'░' * (10 - bar_len)}[/dim]"
+        table.add_row(prov.title(), f"{count:,}", f"{share:.1%}", bar)
+    console.print(table)
+    console.print()
+
+
+def _render_command_breakdown(breakdown: dict) -> None:
+    """Render CLI command invocation breakdown table when metrics exist."""
+    if not breakdown:
+        return
+    table = Table(
+        box=ROUNDED_BOX,
+        border_style=Colors.BORDER_SUBTLE,
+        header_style=f"bold {Colors.PRIMARY}",
+        title=f"[{Colors.TEXT_TERTIARY}]CLI Command Invocations[/{Colors.TEXT_TERTIARY}]",
+        title_justify="left",
+        expand=False,
+    )
+    table.add_column("Command", style=f"bold {Colors.TEXT_PRIMARY}")
+    table.add_column("Count", justify="right", style=Colors.TEXT_SECONDARY)
+    table.add_column("Share", justify="right", style=Colors.TEXT_MUTED)
+    total = sum(breakdown.values()) or 1
+    for cmd, count in breakdown.items():
+        table.add_row(cmd, f"{count:,}", f"{count / total:.1%}")
+    console.print(table)
+
+
 @app.command("show")
 def show_summary(
     as_json: bool = typer.Option(
@@ -47,139 +158,17 @@ def show_summary(
     """Show global native usage summary from local metrics."""
     try:
         summary = get_summary()
-
         if as_json:
             print(json.dumps(summary, indent=2))
             raise typer.Exit(0)
 
-        # Determine Date Range
-        if summary.get("first_seen") and summary.get("last_seen"):
-            dates = (
-                f"[bold {Colors.PRIMARY}]{summary['first_seen']}[/bold {Colors.PRIMARY}] to "
-                f"[bold {Colors.PRIMARY}]{summary['last_seen']}[/bold {Colors.PRIMARY}]"
-            )
-        else:
-            dates = f"[{Colors.TEXT_MUTED}]No recorded activity yet[/{Colors.TEXT_MUTED}]"
-
-        total_queries = summary.get("total_queries", 0)
-        successful_queries = summary.get("successful_queries", 0)
-        failed_queries = summary.get("failed_queries", 0)
-        total_tokens = summary.get("total_tokens", 0)
-        prompt_tokens = summary.get("prompt_tokens", 0)
-        completion_tokens = summary.get("completion_tokens", 0)
-        cost_usd = summary.get("estimated_cost_usd", 0.0)
-        avg_latency = summary.get("avg_latency_ms", 0.0)
-        total_commands = summary.get("total_commands", 0)
-
-        success_pct = (successful_queries / total_queries * 100) if total_queries > 0 else 0.0
-
-        # KPI Tiles Grid
-        kpi_table = Table.grid(padding=(0, 3))
-        kpi_table.add_column()
-        kpi_table.add_column()
-        kpi_table.add_column()
-        kpi_table.add_column()
-
-        # Row 1: Headers / Category labels
-        kpi_table.add_row(
-            Text("Total Queries:", style=f"bold {Colors.TEXT_MUTED}"),
-            Text("Tokens Consumed:", style=f"bold {Colors.TEXT_MUTED}"),
-            Text("Estimated Cost:", style=f"bold {Colors.TEXT_MUTED}"),
-            Text("Avg Latency:", style=f"bold {Colors.TEXT_MUTED}"),
-        )
-
-        # Row 2: Hero KPI Numbers
-        kpi_table.add_row(
-            Text(f"{total_queries:,}", style=f"bold {Colors.TEXT_PRIMARY}"),
-            Text(f"{total_tokens:,}", style=f"bold {Colors.AI_ACCENT}"),
-            Text(f"${cost_usd:.4f}", style=f"bold {Colors.WARNING}"),
-            Text(f"{avg_latency:.1f} ms", style=f"bold {Colors.PRIMARY}"),
-        )
-
-        # Row 3: Sub-metrics
-        success_style = Colors.SUCCESS if success_pct >= 90 else Colors.WARNING
-        ok_err_str = (
-            f"[{success_style}]{successful_queries:,} ok[/{success_style}] [dim]·[/dim] "
-            f"[{Colors.ERROR}]{failed_queries:,} err[/{Colors.ERROR}]"
-        )
-        kpi_table.add_row(
-            Text.from_markup(ok_err_str),
-            Text.from_markup(f"[dim]{prompt_tokens:,} in · {completion_tokens:,} out[/dim]"),
-            Text.from_markup(f"[dim]{total_commands:,} CLI runs[/dim]"),
-            Text.from_markup(f"[{success_style}]{success_pct:.1f}% success[/{success_style}]"),
-        )
-
-        period_line = Text()
-        period_line.append(f"  {Icons.time()} Activity: ", style=f"{Colors.TEXT_MUTED}")
-        period_line.append_text(Text.from_markup(dates))
-
-        content = Group(
-            period_line,
-            Text(""),
-            kpi_table,
-        )
-
-        console.print(
-            Panel(
-                content,
-                title=f"[bold {Colors.PRIMARY}]⟡ Local Usage & Token Analytics[/bold {Colors.PRIMARY}]",
-                box=ROUNDED_BOX,
-                border_style=Colors.BORDER_DEFAULT,
-                padding=(1, 2),
-                expand=False,
-            )
-        )
-        console.print()
-
-        # Provider Breakdown
-        if summary.get("provider_breakdown"):
-            table = Table(
-                box=ROUNDED_BOX,
-                border_style=Colors.BORDER_SUBTLE,
-                header_style=f"bold {Colors.PRIMARY}",
-                title=f"[{Colors.TEXT_TERTIARY}]AI Provider Distribution[/{Colors.TEXT_TERTIARY}]",
-                title_justify="left",
-                expand=False,
-            )
-            table.add_column("Provider", style=f"bold {Colors.TEXT_PRIMARY}")
-            table.add_column("Queries", justify="right", style=Colors.AI_ACCENT)
-            table.add_column("Share", justify="right", style=Colors.TEXT_SECONDARY)
-            table.add_column("Distribution", width=14)
-
-            total_prov_queries = sum(summary["provider_breakdown"].values()) or 1
-            for prov, count in summary["provider_breakdown"].items():
-                share = count / total_prov_queries
-                bar_len = int(share * 10)
-                bar = f"[{Colors.PRIMARY}]{'█' * bar_len}[/{Colors.PRIMARY}][dim]{'░' * (10 - bar_len)}[/dim]"
-                table.add_row(prov.title(), f"{count:,}", f"{share:.1%}", bar)
-            console.print(table)
-            console.print()
-
-        # Command Breakdown
-        if summary.get("command_breakdown"):
-            table = Table(
-                box=ROUNDED_BOX,
-                border_style=Colors.BORDER_SUBTLE,
-                header_style=f"bold {Colors.PRIMARY}",
-                title=f"[{Colors.TEXT_TERTIARY}]CLI Command Invocations[/{Colors.TEXT_TERTIARY}]",
-                title_justify="left",
-                expand=False,
-            )
-            table.add_column("Command", style=f"bold {Colors.TEXT_PRIMARY}")
-            table.add_column("Count", justify="right", style=Colors.TEXT_SECONDARY)
-            table.add_column("Share", justify="right", style=Colors.TEXT_MUTED)
-
-            total_cmds = sum(summary["command_breakdown"].values()) or 1
-            for cmd, count in summary["command_breakdown"].items():
-                share = count / total_cmds
-                table.add_row(cmd, f"{count:,}", f"{share:.1%}")
-            console.print(table)
-
+        _render_analytics_overview_panel(summary)
+        _render_provider_breakdown(summary.get("provider_breakdown", {}))
+        _render_command_breakdown(summary.get("command_breakdown", {}))
         console.print(
             f"\n[dim {Colors.TEXT_MUTED}]Note: Local metrics reflect this machine only. "
             f"For cloud tracing, check your configured Logfire dashboard.[/dim {Colors.TEXT_MUTED}]"
         )
-
     except typer.Exit:
         raise
     except KeyboardInterrupt:

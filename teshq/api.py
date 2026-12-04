@@ -79,12 +79,59 @@ class TeshQuery:
     automatically from config or can be passed explicitly.
     """
 
+    @staticmethod
+    def _resolve_initial_db_url(
+        engine: Optional[Any],
+        db_url: Optional[str],
+        connection_name: Optional[str],
+        config: Dict[str, Any],
+    ) -> Optional[str]:
+        """Resolve DB URL from custom BYOE engine, explicit URL, named connection, or config."""
+        if engine is not None and not db_url:
+            if not hasattr(engine, "url"):
+                return str(engine)
+            try:
+                return engine.url.render_as_string(hide_password=False)
+            except Exception:
+                return str(engine.url)
+        if db_url:
+            return db_url
+        if connection_name:
+            return connection_manager.get_named_connection(connection_name).db_url
+        return config.get("DATABASE_URL") or None
+
+    def _validate_init_configuration(self) -> None:
+        """Verify required DB and provider credentials at initialization time."""
+        has_auth = bool(self.azure_api_key or self.gemini_api_key or self._provider == "local")
+        if not self.db_url and self._custom_engine is None and not has_auth:
+            raise ValueError(
+                "Database URL is required (or provide engine=). "
+                "Provide it via db_url=, engine=, or configure with: teshq config --db"
+            )
+        if self._provider == "azure":
+            required = (
+                (self.azure_api_key, "azure_api_key (or AZURE_OPENAI_API_KEY)"),
+                (self.azure_endpoint, "azure_endpoint (or AZURE_OPENAI_ENDPOINT)"),
+                (self.azure_deployment, "azure_deployment (or AZURE_OPENAI_DEPLOYMENT)"),
+            )
+            missing = [label for value, label in required if not value]
+            if missing:
+                raise ValueError(
+                    "Azure OpenAI requires: " + ", ".join(missing) + ". "
+                    "Configure with: teshq config --azure"
+                )
+        elif self._provider != "local" and not self.gemini_api_key:
+            raise ValueError(
+                "Gemini API key is required. Provide via gemini_api_key= or: teshq config --gemini"
+            )
+
     def __init__(
         self,
         db_url: Optional[str] = None,
         # Bring-Your-Own-Engine & Business Context
         engine: Optional[Any] = None,
         business_context: Optional[Union[Dict[str, str], str]] = None,
+        connection_name: Optional[str] = None,
         # Google Gemini params
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
@@ -114,72 +161,22 @@ class TeshQuery:
             auto_save_config: Whether to persist provided credentials to config files.
         """
         config = get_config()
-
         self._custom_engine = engine
+        self._connection_name = connection_name
         self.business_context = business_context
+        self.db_url = self._resolve_initial_db_url(engine, db_url, connection_name, config)
 
-        # Resolve database URL
-        if engine is not None and not db_url:
-            if hasattr(engine, "url"):
-                try:
-                    self.db_url = engine.url.render_as_string(hide_password=False)
-                except Exception:
-                    self.db_url = str(engine.url)
-            else:
-                self.db_url = str(engine)
-        else:
-            self.db_url = db_url or config.get("DATABASE_URL") or None
-
-        # Resolve provider
-        self._provider = (
-            provider
-            or ("azure" if azure_api_key else None)
-            or config.get("LLM_PROVIDER")
-            or "google"
-        )
-
-        # Resolve Google credentials
+        self._provider = provider or ("azure" if azure_api_key else None) or config.get("LLM_PROVIDER") or "google"
         self.gemini_api_key = gemini_api_key or config.get("GEMINI_API_KEY") or None
         self.gemini_model = gemini_model or config.get("GEMINI_MODEL") or "gemini-2.0-flash-lite"
 
-        # Resolve Azure credentials
         self.azure_api_key = azure_api_key or config.get("AZURE_OPENAI_API_KEY") or None
         self.azure_endpoint = azure_endpoint or config.get("AZURE_OPENAI_ENDPOINT") or None
         self.azure_deployment = azure_deployment or config.get("AZURE_OPENAI_DEPLOYMENT") or None
         self.azure_api_version = azure_api_version or config.get("AZURE_OPENAI_API_VERSION") or "2024-10-21"
-
         self.auto_save_config = auto_save_config
 
-        # Validate required config
-        has_auth = bool(self.azure_api_key or self.gemini_api_key or self._provider == "local")
-        if not self.db_url and self._custom_engine is None and not has_auth:
-            raise ValueError(
-                "Database URL is required (or provide engine=). "
-                "Provide it via db_url=, engine=, or configure with: teshq config --db"
-            )
-
-        if self._provider == "azure":
-            missing = []
-            if not self.azure_api_key:
-                missing.append("azure_api_key (or AZURE_OPENAI_API_KEY)")
-            if not self.azure_endpoint:
-                missing.append("azure_endpoint (or AZURE_OPENAI_ENDPOINT)")
-            if not self.azure_deployment:
-                missing.append("azure_deployment (or AZURE_OPENAI_DEPLOYMENT)")
-            if missing:
-                raise ValueError(
-                    "Azure OpenAI requires: " + ", ".join(missing) + ". "
-                    "Configure with: teshq config --azure"
-                )
-        elif self._provider == "local":
-            pass
-        else:
-            if not self.gemini_api_key:
-                raise ValueError(
-                    "Gemini API key is required. Provide via gemini_api_key= or: teshq config --gemini"
-                )
-
-        # Lazy-initialized components
+        self._validate_init_configuration()
         self._engine: Optional[TeshEngine] = None
         self._schema_cache = None
 
@@ -189,21 +186,23 @@ class TeshQuery:
     def save_configuration(self) -> bool:
         """Persist current configuration to config files (secrets to .env, rest to config.yaml)."""
         config_data: Dict[str, Optional[str]] = {
-            "DATABASE_URL": self.db_url,
             "LLM_PROVIDER": self._provider,
         }
+        if self.db_url:
+            config_data["DATABASE_URL"] = self.db_url
         if self._provider == "azure":
-            config_data.update({
+            azure_fields = {
                 "AZURE_OPENAI_API_KEY": self.azure_api_key,
                 "AZURE_OPENAI_ENDPOINT": self.azure_endpoint,
                 "AZURE_OPENAI_DEPLOYMENT": self.azure_deployment,
                 "AZURE_OPENAI_API_VERSION": self.azure_api_version,
-            })
-        elif self._provider == "local":
-            pass
-        else:
-            config_data["GEMINI_API_KEY"] = self.gemini_api_key
-            config_data["GEMINI_MODEL"] = self.gemini_model
+            }
+            config_data.update({k: v for k, v in azure_fields.items() if v is not None})
+        elif self._provider != "local":
+            if self.gemini_api_key is not None:
+                config_data["GEMINI_API_KEY"] = self.gemini_api_key
+            if self.gemini_model is not None:
+                config_data["GEMINI_MODEL"] = self.gemini_model
         return save_config(config_data)
 
     # ------------------------------------------------------------------
@@ -241,8 +240,9 @@ class TeshQuery:
             overwrite=overwrite,
             persist=persist,
         )
-        if not self.db_url or is_default:
-            self.db_url = conn.db_url
+        if not self.db_url or is_default or overwrite:
+            if not self.db_url or is_default:
+                self.db_url = conn.db_url
             self._engine = None
             self._schema_cache = None
         return conn
@@ -257,13 +257,17 @@ class TeshQuery:
 
     def remove_connection(self, name: str, persist: bool = False) -> None:
         """Remove a named database connection and dispose its resources."""
+        try:
+            removed_url = connection_manager.get_named_connection(name).db_url
+        except Exception:
+            removed_url = None
         connection_manager.remove_connection(name, persist=persist)
         if connection_manager._default_connection_name:
             self.db_url = connection_manager.get_named_connection(
                 connection_manager._default_connection_name
             ).db_url
-        elif not connection_manager._connections:
-            self.db_url = None
+        elif not connection_manager._connections and self.db_url == removed_url:
+            self.db_url = get_config().get("DATABASE_URL") or None
         self._engine = None
         self._schema_cache = None
 
@@ -292,6 +296,7 @@ class TeshQuery:
             common_kwargs = {
                 "engine": self._custom_engine,
                 "business_context": self.business_context,
+                "connection_name": self._connection_name,
             }
             if self._provider == "azure":
                 self._engine = TeshEngine(
@@ -435,6 +440,50 @@ class TeshQuery:
             parameters=parameters,
         )
 
+    @staticmethod
+    def _format_file_export_output(df: "pd.DataFrame", output_format: str, output_path: Optional[str]) -> str:
+        """Render or write file-based query output formats uniformly."""
+        if output_format == "csv":
+            if output_path:
+                df.to_csv(output_path, index=False)
+                return output_path
+            return df.to_csv(index=False)
+        if output_format == "jsonl":
+            if output_path:
+                from teshq.utils.save import save_to_jsonl
+                save_to_jsonl(df, output_path)
+                return output_path
+            return df.to_json(orient="records", lines=True)
+        if not output_path:
+            raise ValueError(f"output_path is required when output_format='{output_format}'.")
+        if output_format == "excel":
+            from teshq.utils.save import save_to_excel
+            save_to_excel(df, output_path)
+        else:
+            from teshq.utils.save import save_to_parquet
+            save_to_parquet(df, output_path)
+        return output_path
+
+    @staticmethod
+    def _format_query_output(
+        result: QueryResult,
+        output_format: str,
+        output_path: Optional[str],
+        return_sql: bool,
+    ) -> Any:
+        """Format a QueryResult into the requested return structure or exported file."""
+        if output_format in ("arrow", "polars"):
+            payload_val = getattr(result, output_format)
+            if return_sql:
+                return {"sql": result.query, "parameters": result.parameters, output_format: payload_val}
+            return payload_val
+        if output_format in ("csv", "excel", "parquet", "jsonl"):
+            return TeshQuery._format_file_export_output(result.dataframe, output_format, output_path)
+        if output_format == "dict":
+            return result.to_dict(include_sql=True) if return_sql else result.results
+        df = result.dataframe
+        return {"sql": result.query, "parameters": result.parameters, "dataframe": df} if return_sql else df
+
     def query(
         self,
         natural_language_query: str,
@@ -468,7 +517,6 @@ class TeshQuery:
             - CSV string or saved file path when ``output_format="csv"``.
             - Saved file path when ``output_format="excel"``.
         """
-        # Backwards compatibility
         if kwargs.get("return_dataframe") is True:
             output_format = "dataframe"
 
@@ -496,58 +544,7 @@ class TeshQuery:
             parameters=engine_result.parameters,
             natural_language_query=natural_language_query,
         )
-
-        if output_format == "arrow":
-            if return_sql:
-                return {"sql": result.query, "parameters": result.parameters, "arrow": result.arrow}
-            return result.arrow
-
-        elif output_format == "polars":
-            if return_sql:
-                return {"sql": result.query, "parameters": result.parameters, "polars": result.polars}
-            return result.polars
-
-        elif output_format == "csv":
-            df = result.dataframe
-            if output_path:
-                df.to_csv(output_path, index=False)
-                return output_path
-            return df.to_csv(index=False)
-
-        elif output_format == "excel":
-            df = result.dataframe
-            if not output_path:
-                raise ValueError("output_path is required when output_format='excel'.")
-            from teshq.utils.save import save_to_excel
-            save_to_excel(df, output_path)
-            return output_path
-
-        elif output_format == "parquet":
-            df = result.dataframe
-            if not output_path:
-                raise ValueError("output_path is required when output_format='parquet'.")
-            from teshq.utils.save import save_to_parquet
-            save_to_parquet(df, output_path)
-            return output_path
-
-        elif output_format == "jsonl":
-            df = result.dataframe
-            if output_path:
-                from teshq.utils.save import save_to_jsonl
-                save_to_jsonl(df, output_path)
-                return output_path
-            return df.to_json(orient="records", lines=True)
-
-        elif output_format == "dict":
-            if return_sql:
-                return result.to_dict(include_sql=True)
-            return result.results
-
-        else:  # dataframe
-            df = result.dataframe
-            if return_sql:
-                return {"sql": result.query, "parameters": result.parameters, "dataframe": df}
-            return df
+        return self._format_query_output(result, output_format, output_path, return_sql)
 
     def query_df(
         self,
@@ -819,6 +816,7 @@ class TeshQuery:
         join_keys: Optional[List[str]] = None,
         join_type: str = "outer",
         dry_run: bool = False,
+        full_schema: bool = False,
     ) -> Any:
         """
         Execute a cross-database query combining results across multiple connections.
@@ -830,6 +828,7 @@ class TeshQuery:
             join_keys: Common join keys across subquery results (e.g. ['month']).
             join_type: Join method ('outer', 'inner', 'left').
             dry_run: If True, validate plans without executing SQL.
+            full_schema: If True, include all tables in LLM synthesis per database.
 
         Returns:
             CrossDatabaseResult object containing combined DataFrame, subquery results,
@@ -837,13 +836,23 @@ class TeshQuery:
         """
         from teshq.core.federation import CrossDatabaseOrchestrator
         orchestrator = CrossDatabaseOrchestrator(connection_manager)
-        plan = orchestrator.plan_query(
-            nl_query=natural_language_query,
-            target_connections=target_connections,
-            predefined_subqueries=subqueries,
-            join_keys=join_keys,
-            join_type=join_type,
-        )
+        if subqueries is not None:
+            plan = orchestrator.plan_query(
+                nl_query=natural_language_query,
+                target_connections=target_connections,
+                predefined_subqueries=subqueries,
+                join_keys=join_keys,
+                join_type=join_type,
+            )
+        else:
+            plan = orchestrator.synthesize_plan(
+                nl_query=natural_language_query,
+                engine=self.engine,
+                target_connections=target_connections,
+                join_keys=join_keys,
+                join_type=join_type,
+                full_schema=full_schema,
+            )
         return orchestrator.execute_plan(plan, dry_run=dry_run)
 
     def health_check(self) -> Dict[str, Any]:

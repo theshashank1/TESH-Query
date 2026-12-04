@@ -2,7 +2,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import typer
 from dotenv import load_dotenv
@@ -98,7 +98,7 @@ def _resolve_introspect_target(
     raise ValueError("No database URL configured. Run 'teshq config --db' or pass '--db-url' / '--connection'.")
 
 
-def _render_introspection_tables(tables: Dict[str, Any]) -> None:
+def _render_introspection_tables(tables: Dict[str, Any], connection_name: Optional[str] = None) -> None:
     """Render a compact summary table of introspected database tables."""
     from rich.table import Table
 
@@ -131,9 +131,10 @@ def _render_introspection_tables(tables: Dict[str, Any]) -> None:
 
     console.print(table)
     if len(sorted_names) > max_rows:
+        explore_hint = f"teshq db explore -c {connection_name}" if connection_name else "teshq db explore"
         console.print(
             f"  [{Colors.TEXT_MUTED}]Showing first {max_rows} of {len(sorted_names)} tables "
-            f"— run 'teshq db explore' for full tree[/{Colors.TEXT_MUTED}]"
+            f"— run '{explore_hint}' for full tree[/{Colors.TEXT_MUTED}]"
         )
 
 
@@ -143,6 +144,7 @@ def _render_introspection_summary(
     source_label: str,
     elapsed_ms: int,
     full_schema: bool,
+    connection_name: Optional[str] = None,
 ) -> None:
     """Print detailed metrics, discovered tables table, and exact saved schema paths."""
     tables = result.get("tables", {})
@@ -172,7 +174,7 @@ def _render_introspection_summary(
         f"[dim]{elapsed_ms}ms[/dim]"
     )
     console.print(f"  [{Colors.TEXT_TERTIARY}]Summary:[/{Colors.TEXT_TERTIARY}] {summary_line}\n")
-    _render_introspection_tables(tables)
+    _render_introspection_tables(tables, connection_name=connection_name)
     console.print()
     console.print(_build_introspected_schema_tree(tables))
     implicit_rels = rels.get("implicit", [])
@@ -203,16 +205,18 @@ def _render_introspection_summary(
         )
         if norm_cfg == norm_tgt:
             info(f"Updated default cache in {_format_display_path(SCHEMA_DIR)}/")
-    tip("Run a natural language query with 'teshq query \"...\"'")
+    query_hint = f"teshq query \"...\" -c {connection_name}" if connection_name else "teshq query \"...\""
+    tip(f"Run a natural language query with '{query_hint}'")
 
 
 def display_db_dashboard() -> None:
     """Render a clean database connection and schema status HUD."""
     from rich.panel import Panel
 
+    from teshq.core.connection import resolve_effective_database_url
     from teshq.core.schema_graph import SchemaGraph
 
-    db_url = get_configured_database_url()
+    db_url = resolve_effective_database_url(get_configured_database_url(), manager=connection_manager)
     if db_url:
         masked, db_status, _ = _format_target_status(db_url)
         db_detail = f"[{Colors.TEXT_PRIMARY}]{masked}[/{Colors.TEXT_PRIMARY}]"
@@ -223,6 +227,10 @@ def display_db_dashboard() -> None:
     try:
         graph = SchemaGraph.from_schema_file()
         tables = graph.get_all_tables()
+        if not tables and db_url:
+            per_db_schema = get_db_schema_path(db_url).parent / "schema.json"
+            if per_db_schema.exists():
+                tables = SchemaGraph.from_schema_file(str(per_db_schema)).get_all_tables()
         table_count = len(tables)
         if table_count > 0:
             schema_info = f"[bold {Colors.SUCCESS}]{table_count} tables[/bold {Colors.SUCCESS}] cached and ready"
@@ -233,7 +241,15 @@ def display_db_dashboard() -> None:
 
     named_conns = connection_manager.list_connections()
     if named_conns:
-        named_info = f"[bold {Colors.SUCCESS}]{len(named_conns)} connection(s)[/bold {Colors.SUCCESS}] configured"
+        preview_names = ", ".join(
+            f"{c['name']}*" if c.get("is_default") else c["name"]
+            for c in named_conns[:5]
+        )
+        suffix = f" (+{len(named_conns) - 5} more)" if len(named_conns) > 5 else ""
+        named_info = (
+            f"[bold {Colors.SUCCESS}]{len(named_conns)} connection(s)[/bold {Colors.SUCCESS}] "
+            f"[dim]({preview_names}{suffix})[/dim]"
+        )
     else:
         named_info = f"[{Colors.TEXT_MUTED}]0 configured (use 'teshq db connection add')[/{Colors.TEXT_MUTED}]"
 
@@ -282,6 +298,7 @@ def _run_introspect_and_render(
     schema_name: Optional[str],
     as_json: bool,
     start_time: float,
+    connection_name: Optional[str] = None,
 ) -> int:
     """Execute introspection and emit JSON or Rich summary, returning table count."""
     schema_mode = "full" if full_schema else "minimal"
@@ -311,8 +328,108 @@ def _run_introspect_and_render(
         )
 
     elapsed_ms = int((time.time() - start_time) * 1000)
-    _render_introspection_summary(result, target_url, source_label, elapsed_ms, full_schema)
+    _render_introspection_summary(
+        result, target_url, source_label, elapsed_ms, full_schema, connection_name=connection_name,
+    )
     return len(result.get("tables", {})) if result else 0
+
+
+def _run_batch_introspection(
+    target_names: List[str],
+    effective_detect: bool,
+    full_schema: bool,
+    include_samples: bool,
+    schema_name: Optional[str],
+    as_json: bool,
+) -> int:
+    """Introspect multiple named database connections sequentially and return total table count."""
+    batch_json: Dict[str, Any] = {}
+    total_tables = 0
+    for conn_name in target_names:
+        t_url, src_label = _resolve_introspect_target(None, conn_name)
+        if as_json:
+            res = introspect_db(
+                db_url=t_url,
+                detect_relationships=effective_detect,
+                include_indexes=full_schema,
+                include_sample_data=include_samples,
+                schema_mode="full" if full_schema else "minimal",
+                schema_name=schema_name,
+            )
+            batch_json[conn_name] = res
+            total_tables += len(res.get("tables", {})) if res else 0
+            continue
+        console.print(f"[bold {Colors.PRIMARY}]── {conn_name} ──[/bold {Colors.PRIMARY}]")
+        total_tables += _run_introspect_and_render(
+            t_url, src_label, effective_detect, full_schema,
+            include_samples, schema_name, False, time.time(), connection_name=conn_name,
+        )
+        console.print()
+    if as_json:
+        print(json.dumps(batch_json, indent=2, default=str))
+    return total_tables
+
+
+def _handle_introspect_failure(
+    exc: Exception,
+    cli_logger: CLILogger,
+    logging_active: bool,
+    start_time: float,
+) -> None:
+    """Log and display user-facing errors or interrupts during introspection."""
+    if logging_active:
+        cli_logger.log_command_end(False, time.time() - start_time, error=str(exc), error_type=type(exc).__name__)
+    suggest = (
+        "Check that the SQLite database file exists or reconfigure with 'teshq config --db'."
+        if isinstance(exc, FileNotFoundError)
+        else "Ensure the database is accessible and the credentials/URL are valid."
+    )
+    handle_error(exc, "Database Introspection", suggest_action=suggest)
+
+
+def _run_introspect_target_flow(
+    target_names: List[Optional[str]],
+    db_url: Optional[str],
+    effective_detect: bool,
+    full_schema: bool,
+    include_samples: bool,
+    schema_name: Optional[str],
+    as_json: bool,
+    cli_logger: CLILogger,
+    logging_active: bool,
+    start_time: float,
+    verbose: bool,
+) -> None:
+    """Execute batch or single-target introspection and log completion."""
+    if len(target_names) > 1:
+        total_tables = _run_batch_introspection(
+            target_names, effective_detect, full_schema, include_samples, schema_name, as_json,
+        )
+        if logging_active:
+            cli_logger.log_command_end(True, time.time() - start_time, tables_count=total_tables)
+        return
+
+    single_conn = target_names[0] if target_names else None
+    target_url, source_label = _resolve_introspect_target(db_url, single_conn)
+    if logging_active:
+        cli_logger.log_command_start({
+            "db_url": mask_database_url(target_url),
+            "connection": single_conn,
+            "schema_name": schema_name,
+            "detect_relationships": effective_detect,
+            "include_samples": include_samples,
+            "verbose": verbose,
+        })
+
+    tables_count = _run_introspect_and_render(
+        target_url, source_label, effective_detect, full_schema,
+        include_samples, schema_name, as_json, start_time, connection_name=single_conn,
+    )
+    if logging_active:
+        cli_logger.log_info(
+            "Database introspection completed", tables_count=tables_count, detect_relationships=effective_detect
+        )
+        cli_logger.log_command_end(True, time.time() - start_time, tables_count=tables_count)
 
 
 @app.command()
@@ -323,11 +440,17 @@ def introspect(
         help="Full database URL (e.g. postgresql://user:pass@host:port/dbname).",
         rich_help_panel=PANEL_DB,
     ),
-    connection: Optional[str] = typer.Option(
+    connection: Optional[List[str]] = typer.Option(
         None,
         "--connection",
         "-c",
-        help="Named database connection to introspect.",
+        help="Named database connection(s) to introspect (repeatable or comma-separated).",
+        rich_help_panel=PANEL_DB,
+    ),
+    all_connections: bool = typer.Option(
+        False,
+        "--all-connections",
+        help="Introspect all configured named database connections.",
         rich_help_panel=PANEL_DB,
     ),
     schema_name: Optional[str] = typer.Option(
@@ -379,72 +502,36 @@ def introspect(
     """
     Perform database schema introspection optimized for LLM query generation.
     """
+    from teshq.core.connection import parse_connection_names
+
     cli_logger = CLILogger("introspect")
     logging_active = cli_logger.setup_file_logging(verbose)
     start_time = time.time()
 
     try:
         effective_detect = detect_relationships and not no_detect_relationships
-        target_url, source_label = _resolve_introspect_target(db_url, connection)
+        if (connection or all_connections) and db_url:
+            raise ValueError("Pass either --connection/--all-connections or --db-url, not both.")
+        target_names = parse_connection_names(connection, all_connections=all_connections)
+
         if not as_json:
             print_header("Database Schema Introspection", level=2)
 
-        if logging_active:
-            cli_logger.log_command_start({
-                "db_url": mask_database_url(target_url),
-                "connection": connection,
-                "schema_name": schema_name,
-                "detect_relationships": effective_detect,
-                "include_samples": include_samples,
-                "verbose": verbose,
-            })
-
-        tables_count = _run_introspect_and_render(
-            target_url,
-            source_label,
-            effective_detect,
-            full_schema,
-            include_samples,
-            schema_name,
-            as_json,
-            start_time,
+        _run_introspect_target_flow(
+            target_names, db_url, effective_detect, full_schema, include_samples,
+            schema_name, as_json, cli_logger, logging_active, start_time, verbose,
         )
-
-        if logging_active:
-            cli_logger.log_info(
-                "Database introspection completed",
-                tables_count=tables_count,
-                detect_relationships=effective_detect,
-            )
-            cli_logger.log_command_end(True, time.time() - start_time, tables_count=tables_count)
-
     except typer.Exit:
         raise
     except KeyboardInterrupt:
         if logging_active:
             cli_logger.log_command_end(
-                False,
-                time.time() - start_time,
-                error="Cancelled by user",
-                error_type="KeyboardInterrupt",
+                False, time.time() - start_time, error="Cancelled by user", error_type="KeyboardInterrupt"
             )
         console.print(f"\n[{Colors.TEXT_MUTED}]Operation cancelled.[/{Colors.TEXT_MUTED}]")
         raise typer.Exit(0)
     except Exception as e:
-        if logging_active:
-            cli_logger.log_command_end(
-                False,
-                time.time() - start_time,
-                error=str(e),
-                error_type=type(e).__name__,
-            )
-
-        suggest = (
-            "Check that the SQLite database file exists or reconfigure with 'teshq config --db'."
-            if isinstance(e, FileNotFoundError)
-            else "Ensure the database is accessible and the credentials/URL are valid."
-        )
-        handle_error(e, "Database Introspection", suggest_action=suggest)
+        _handle_introspect_failure(e, cli_logger, logging_active, start_time)
         raise typer.Exit(code=1)
     finally:
         if logging_active:
@@ -520,29 +607,89 @@ def _build_schema_tree(graph: Any, tables: list) -> Any:
     return root
 
 
+def _load_or_introspect_schema_graph(db_url: str, label: str) -> Any:
+    """Load cached per-DB schema graph, introspecting live if not yet cached."""
+    from teshq.core.schema_graph import SchemaGraph
+
+    schema_path = get_db_schema_path(db_url).parent / "schema.json"
+    if not schema_path.exists():
+        with status(f"Introspecting {label}..."):
+            introspect_db(db_url=db_url)
+    return SchemaGraph.from_schema_file(str(schema_path))
+
+
+def _resolve_default_explore_graph() -> Any:
+    """Resolve schema graph from global cache or active default connection schema."""
+    from teshq.core.connection import resolve_effective_database_url
+    from teshq.core.schema_graph import SchemaGraph
+
+    graph = SchemaGraph.from_schema_file()
+    if graph.get_all_tables():
+        return graph
+    effective_url = resolve_effective_database_url(get_configured_database_url(), manager=connection_manager)
+    if effective_url:
+        per_db = get_db_schema_path(effective_url).parent / "schema.json"
+        if per_db.exists():
+            return SchemaGraph.from_schema_file(str(per_db))
+    return graph
+
+
+def _render_explore_connections(target_names: List[str]) -> None:
+    """Render schema trees for one or more named connections."""
+    for conn_name in target_names:
+        t_url, src_label = _resolve_introspect_target(None, conn_name)
+        graph = _load_or_introspect_schema_graph(t_url, src_label)
+        tables = graph.get_all_tables()
+        if len(target_names) > 1:
+            console.print(f"[bold {Colors.PRIMARY}]── {conn_name} ──[/bold {Colors.PRIMARY}]")
+        if tables:
+            console.print(_build_schema_tree(graph, tables))
+        else:
+            warning(f"No tables found in connection '{conn_name}'.")
+        console.print()
+
+
 @app.command(name="explore", help="Display visual schema tree of tables, columns, and foreign keys.")
 def explore_schema(
-    connection: str = typer.Option(
+    connection: Optional[List[str]] = typer.Option(
         None,
         "--connection",
         "-c",
-        help="Target named database connection to explore.",
+        help="Target named database connection(s) to explore (repeatable or comma-separated).",
+        rich_help_panel=PANEL_DB,
+    ),
+    all_connections: bool = typer.Option(
+        False,
+        "--all-connections",
+        help="Explore schemas across all configured named connections.",
+        rich_help_panel=PANEL_DB,
+    ),
+    db_url: Optional[str] = typer.Option(
+        None,
+        "--db-url",
+        help="Explicit database URL to explore.",
+        rich_help_panel=PANEL_DB,
     ),
 ) -> None:
     """Explore introspected schema in an interactive visual tree."""
-    from teshq.core.schema_graph import SchemaGraph
+    from teshq.core.connection import parse_connection_names
 
     print_header("Database Schema Explorer", level=2)
 
     try:
-        if connection:
-            conn_obj = connection_manager.get_named_connection(connection)
-            schema_path = get_db_schema_path(conn_obj.db_url).parent / "schema.json"
-            if not schema_path.exists():
-                introspect_db(db_url=conn_obj.db_url)
-            graph = SchemaGraph.from_schema_file(str(schema_path))
+        if (connection or all_connections) and db_url:
+            raise ValueError("Pass either --connection/--all-connections or --db-url, not both.")
+        target_names = parse_connection_names(connection, all_connections=all_connections)
+
+        if target_names:
+            _render_explore_connections(target_names)
+            return
+
+        if db_url:
+            t_url, src_label = _resolve_introspect_target(db_url, None)
+            graph = _load_or_introspect_schema_graph(t_url, src_label)
         else:
-            graph = SchemaGraph.from_schema_file()
+            graph = _resolve_default_explore_graph()
         tables = graph.get_all_tables()
 
         if not tables:
@@ -604,14 +751,24 @@ def preview_table(
         help="Target named database connection.",
         rich_help_panel=PANEL_DB,
     ),
+    db_url: Optional[str] = typer.Option(
+        None,
+        "--db-url",
+        help="Explicit database URL to preview from.",
+        rich_help_panel=PANEL_DB,
+    ),
 ) -> None:
     """Preview sample rows from a specific database table."""
     try:
-        target_url, _ = _resolve_introspect_target(None, connection)
+        target_url, _ = _resolve_introspect_target(db_url, connection)
         query = _build_preview_query(table_name, limit, target_url)
 
         with status(f"Fetching sample data from {table_name}..."):
-            rows = connection_manager.execute_query_with_timeout(target_url, query)
+            rows = connection_manager.execute_query_with_timeout(
+                target_url,
+                query,
+                engine_name=connection or "default",
+            )
 
         if not rows:
             tip(f"Table '{table_name}' contains 0 rows.")
@@ -651,25 +808,75 @@ conn_app = typer.Typer(
 )
 
 
+def _resolve_add_connection_url(
+    db_url: Optional[str],
+    db_type: Optional[str],
+    user: Optional[str],
+    password: Optional[str],
+    host: Optional[str],
+    port: Optional[int],
+    database: Optional[str],
+    interactive: bool,
+) -> str:
+    """Resolve database URL from positional arg, structured flags, or interactive wizard."""
+    if db_url:
+        return db_url
+    from teshq.cli.config import _build_db_url_from_flags, configure_database_interactive
+
+    if any([db_type, host, port, user, password, database]):
+        return _build_db_url_from_flags(db_type, user, password, host, port, database)
+    if interactive or os.isatty(0):
+        return configure_database_interactive()
+    raise ValueError("Provide DB_URL, structured flags (--db-type ...), or pass --interactive.")
+
+
 @conn_app.command(name="add", help="Add or update a named database connection.")
 def add_connection_cmd(
     name: str = typer.Argument(..., help="Unique identifier for this connection."),
-    db_url: str = typer.Argument(..., help="Database connection URL."),
+    db_url: Optional[str] = typer.Argument(
+        None, help="Database URL (omit to build from --db-type flags or interactive prompt)."
+    ),
     default: bool = typer.Option(False, "--default", "-d", help="Set this connection as the default."),
     description: str = typer.Option(None, "--description", "--desc", help="Optional description."),
+    interactive: bool = typer.Option(
+        False, "--interactive", "-i", help="Interactively choose dialect and prompt for connection details."
+    ),
+    db_type: Optional[str] = typer.Option(None, "--db-type", help="Database dialect (sqlite, postgresql, mysql, ...)."),
+    host: Optional[str] = typer.Option(None, "--host", "--db-host", help="Database server host."),
+    port: Optional[int] = typer.Option(None, "--port", "--db-port", help="Database server port."),
+    user: Optional[str] = typer.Option(None, "--user", "--db-user", help="Database username."),
+    password: Optional[str] = typer.Option(None, "--password", "--db-password", help="Database password."),
+    database: Optional[str] = typer.Option(None, "--database", "--db-name", help="Database name or SQLite path."),
+    test_conn: bool = typer.Option(False, "--test/--no-test", help="Test live connectivity after adding."),
 ):
     try:
+        resolved_url = _resolve_add_connection_url(
+            db_url, db_type, user, password, host, port, database, interactive
+        )
+        existed = name.strip() in connection_manager._connections
         connection_manager.add_connection(
             name=name,
-            db_url=db_url,
+            db_url=resolved_url,
             set_as_default=default,
             description=description or "",
             overwrite=True,
             persist=True,
         )
-        success(f"Connection '{name}' registered successfully.")
+        success(f"Connection '{name}' {'updated' if existed else 'registered'} successfully.")
         if default:
             info(f"Connection '{name}' set as active default.")
+        if test_conn:
+            ok, msg = connection_manager.test_named_connection(name)
+            if ok:
+                success(f"Connectivity verified for '{name}'. ({msg})")
+            else:
+                error(f"Connectivity check failed for '{name}': {msg}")
+                raise typer.Exit(1)
+    except typer.Exit:
+        raise
+    except KeyboardInterrupt:
+        console.print(f"\n[{Colors.TEXT_MUTED}]Operation cancelled.[/{Colors.TEXT_MUTED}]")
+        raise typer.Exit(0)
     except Exception as e:
         handle_error(e, "Add Connection")
         raise typer.Exit(1)
@@ -718,17 +925,98 @@ def remove_connection_cmd(
         warning(f"Connection '{name}' was not found.")
 
 
-@conn_app.command(name="test", help="Test connectivity to a named database connection.")
+@conn_app.command(name="test", help="Test connectivity to one or all named database connections.")
 def test_connection_cmd(
-    name: str = typer.Argument(..., help="Name of connection to test.")
+    name: Optional[str] = typer.Argument(
+        None, help="Name of connection to test (tests all configured connections if omitted)."
+    ),
+    all_connections: bool = typer.Option(False, "--all", "-a", help="Test all configured connections."),
 ):
-    with status(f"Testing connectivity to '{name}'..."):
-        ok, msg = connection_manager.test_named_connection(name)
-    if ok:
-        success(f"Connection '{name}' succeeded. ({msg})")
-    else:
-        error(f"Connection '{name}' failed: {msg}")
+    if name and not all_connections:
+        with status(f"Testing connectivity to '{name}'..."):
+            ok, msg = connection_manager.test_named_connection(name)
+        if ok:
+            success(f"Connection '{name}' succeeded. ({msg})")
+        else:
+            error(f"Connection '{name}' failed: {msg}")
+            raise typer.Exit(1)
+        return
+
+    from rich.table import Table
+
+    conns = connection_manager.list_connections()
+    if not conns:
+        tip("No named connections configured yet. Run 'teshq db connection add <name> <db_url>' to add one.")
         raise typer.Exit(1)
+
+    table = Table(
+        title="Multi-Database Connectivity Check",
+        box=ROUNDED_BOX,
+        border_style=Colors.BORDER_DEFAULT,
+    )
+    table.add_column("Connection", style=f"bold {Colors.PRIMARY}")
+    table.add_column("Dialect", style=Colors.TEXT_SECONDARY)
+    table.add_column("Status", justify="center")
+    table.add_column("Details", style=Colors.TEXT_TERTIARY)
+
+    failures = 0
+    for c in conns:
+        cname = c["name"]
+        ok, msg = connection_manager.test_named_connection(cname)
+        if not ok:
+            failures += 1
+        badge = (
+            f"[bold {Colors.SUCCESS}]● Connected[/bold {Colors.SUCCESS}]"
+            if ok
+            else f"[bold {Colors.ERROR}]● Failed[/bold {Colors.ERROR}]"
+        )
+        dialect_str = getattr(c.get("dialect"), "value", c.get("dialect", "unknown"))
+        table.add_row(cname, str(dialect_str), badge, str(msg))
+
+    console.print(table)
+    if failures:
+        error(f"{failures}/{len(conns)} connection check(s) failed.")
+        raise typer.Exit(1)
+    success(f"All {len(conns)} database connection(s) succeeded.")
+
+
+@conn_app.command(name="show", help="Show detailed metadata, pool status, and cached schema info for a connection.")
+def show_connection_cmd(
+    name: str = typer.Argument(..., help="Name of connection to inspect."),
+):
+    from rich.panel import Panel
+    from teshq.core.schema_graph import SchemaGraph
+
+    try:
+        conn = connection_manager.get_named_connection(name)
+    except KeyError as exc:
+        handle_error(exc, "Show Connection", suggest_action="Run 'teshq db connection list' to see all names.")
+        raise typer.Exit(1)
+
+    pool_info = connection_manager.get_connection_info(name)
+    schema_file = get_db_schema_path(conn.db_url).parent / "schema.json"
+    schema_summary = "Not introspected yet (run 'teshq db introspect -c ...')"
+    if schema_file.exists():
+        try:
+            tbl_count = len(SchemaGraph.from_schema_file(str(schema_file)).get_all_tables())
+            schema_summary = f"{tbl_count} table(s) cached at {_format_display_path(schema_file)}"
+        except Exception:
+            schema_summary = _format_display_path(schema_file)
+
+    dialect_str = getattr(conn.dialect, "value", conn.dialect)
+    tert = Colors.TEXT_TERTIARY
+    body = (
+        f"[{tert}]Name:[/{tert}]        [bold {Colors.PRIMARY}]{conn.name}[/bold {Colors.PRIMARY}]\n"
+        f"[{tert}]Dialect:[/{tert}]     {dialect_str}\n"
+        f"[{tert}]URL:[/{tert}]         {conn.masked_url}\n"
+        f"[{tert}]Default:[/{tert}]     {'Yes' if conn.is_default else 'No'}\n"
+        f"[{tert}]Description:[/{tert}] {conn.description or '—'}\n"
+        f"[{tert}]Pool:[/{tert}]        {pool_info.get('status', 'not_connected')}"
+        + (f" ({pool_info['pool_class']})" if pool_info.get("pool_class") else "")
+        + f"\n[{tert}]Schema:[/{tert}]      {schema_summary}"
+    )
+    console.print(Panel(body, title=f"[bold {Colors.PRIMARY}]Connection: {conn.name}[/bold {Colors.PRIMARY}]",
+                        box=ROUNDED_BOX, border_style=Colors.BORDER_DEFAULT, expand=False))
 
 
 @conn_app.command(name="default", help="Set the default named database connection.")

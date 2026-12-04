@@ -13,7 +13,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -236,6 +236,67 @@ class CrossDatabaseResult:
         }
 
 
+_BOILERPLATE_SKIP_KEYS: Set[str] = frozenset({
+    "created_at", "updated_at", "deleted_at", "modified_at", "timestamp",
+})
+
+
+def _infer_shared_join_keys(selected_cols_by_db: Dict[str, List[str]]) -> List[str]:
+    """Infer up to 2 high-signal shared join key columns appearing in >= 2 databases."""
+    if len(selected_cols_by_db) < 2:
+        return []
+
+    col_db_counts: Dict[str, int] = {}
+    canonical_name: Dict[str, str] = {}
+    for _db, cols in selected_cols_by_db.items():
+        seen_in_db: Set[str] = set()
+        for col in cols:
+            low = col.lower()
+            if not low or low in _BOILERPLATE_SKIP_KEYS or low in seen_in_db:
+                continue
+            seen_in_db.add(low)
+            col_db_counts[low] = col_db_counts.get(low, 0) + 1
+            canonical_name.setdefault(low, col)
+
+    shared = [name for name, cnt in col_db_counts.items() if cnt >= 2]
+    if not shared:
+        return []
+
+    def _priority(key: str) -> Tuple[int, str]:
+        if key.endswith("_id"):
+            return (0, key)
+        if key in ("email", "sku", "code", "month", "fiscal_month", "date", "region", "country"):
+            return (1, key)
+        if key != "id":
+            return (2, key)
+        return (3, key)
+
+    shared.sort(key=_priority)
+    return [canonical_name[k] for k in shared[:2]]
+
+
+def _build_federated_subquery_prompt(
+    nl_query: str,
+    db_name: str,
+    dialect: Any,
+    all_dbs: List[str],
+    join_keys: List[str],
+) -> str:
+    """Create a scoped single-database subquery instruction for federated synthesis."""
+    other_dbs = ", ".join(d for d in all_dbs if d != db_name)
+    join_hint = (
+        f" Include join key column(s) ({', '.join(join_keys)}) so rows can merge cleanly."
+        if join_keys
+        else ""
+    )
+    return (
+        f"Federated cross-database task across [{', '.join(all_dbs)}]. "
+        f"Write ONLY the read-only {dialect} SQL subquery targeting database '{db_name}' "
+        f"(ignore tables belonging only to other databases: {other_dbs}).{join_hint} "
+        f"Original question: {nl_query}"
+    )
+
+
 class CrossDatabaseOrchestrator:
     """
     Orchestrates cross-database querying across N named connections.
@@ -314,6 +375,88 @@ class CrossDatabaseOrchestrator:
             explanation=explanation or f"Cross-database plan across: {', '.join(conns_to_use)}",
         )
 
+    def synthesize_plan(
+        self,
+        nl_query: str,
+        engine: Any,
+        target_connections: Optional[List[str]] = None,
+        join_keys: Optional[List[str]] = None,
+        join_type: str = "outer",
+        full_schema: bool = False,
+        on_progress: Optional[Callable[[int, str, Optional[str]], None]] = None,
+    ) -> CrossDatabasePlan:
+        """Synthesize dialect-aware read-only SQL subqueries across N named connections."""
+        from teshq.core.retriever import SchemaRetriever
+
+        base_plan = self.plan_query(
+            nl_query=nl_query,
+            target_connections=target_connections,
+            join_keys=join_keys,
+            join_type=join_type,
+        )
+        conns_to_use = [sq.database for sq in base_plan.subqueries]
+        graphs: Dict[str, Any] = {}
+        schemas_str: Dict[str, str] = {}
+        selected_cols_by_db: Dict[str, List[str]] = {}
+
+        for idx, db_name in enumerate(conns_to_use, 1):
+            if on_progress:
+                on_progress(1, f"Inspecting schema ({idx}/{len(conns_to_use)})", db_name)
+            conn = self.connection_manager.get_named_connection(db_name)
+            graph = engine._get_schema_graph_for_connection(db_name, conn.db_url)
+            graphs[db_name] = graph
+            tables = (
+                graph.get_all_tables()
+                if full_schema
+                else (SchemaRetriever(graph).retrieve(nl_query, top_k=8) or graph.get_all_tables()[:8])
+            )
+            schemas_str[db_name] = (
+                graph.compressed_schema_within_budget(tables, 2500)
+                if getattr(engine, "_provider", None) == "local"
+                else graph.compressed_schema(tables)
+            )
+            selected_cols_by_db[db_name] = [
+                col.get("name", "")
+                for tbl in tables
+                for col in graph.get_columns_for_table(tbl)
+                if isinstance(col, dict) and col.get("name")
+            ]
+
+        effective_join_keys = list(join_keys) if join_keys else _infer_shared_join_keys(selected_cols_by_db)
+        subqueries: List[SubquerySpec] = []
+        for idx, db_name in enumerate(conns_to_use, 1):
+            if on_progress:
+                on_progress(3, f"Synthesizing subquery ({idx}/{len(conns_to_use)})", db_name)
+            conn = self.connection_manager.get_named_connection(db_name)
+            client = engine._get_llm_client_for_connection(conn.dialect, conn.db_url)
+            scoped_prompt = _build_federated_subquery_prompt(
+                nl_query, db_name, conn.dialect, conns_to_use, effective_join_keys
+            )
+            sub_plan = client.generate_plan(scoped_prompt, schemas_str[db_name])
+            sql_res: SQLQuery = engine._generate_with_rate_limit_backoff(
+                client, scoped_prompt, schemas_str[db_name], sub_plan
+            )
+            sql_text = normalize_sql(sql_res.query)
+            validate_sql(sql_text, dialect=str(conn.dialect))
+            subqueries.append(
+                SubquerySpec(
+                    database=db_name,
+                    sql=sql_text,
+                    purpose=f"Subquery for {db_name} ({conn.dialect})",
+                    join_keys=effective_join_keys,
+                    parameters=sql_res.parameters or {},
+                    row_limit=self.default_row_limit,
+                )
+            )
+
+        return CrossDatabasePlan(
+            nl_query=nl_query,
+            subqueries=subqueries,
+            join_keys=effective_join_keys,
+            join_type=join_type,
+            explanation=f"Synthesized cross-database plan across: {', '.join(conns_to_use)}",
+        )
+
     def validate_plan(self, plan: CrossDatabasePlan) -> Tuple[bool, List[str]]:
         """
         Validate all subqueries in the plan independently against target dialects.
@@ -352,136 +495,127 @@ class CrossDatabaseOrchestrator:
 
         return (len(errors) == 0), errors
 
+    def _build_dry_run_result(self, plan: CrossDatabasePlan, t0: float) -> CrossDatabaseResult:
+        """Build a dry-run CrossDatabaseResult without executing subqueries."""
+        subquery_results = SubqueryResultsList(
+            SubqueryExecutionResult(
+                database=sq.database,
+                sql=normalize_sql(sq.sql),
+                rows=[],
+                row_count=0,
+                latency_ms=0,
+                success=True,
+                error="dry_run",
+                alias=sq.alias,
+            )
+            for sq in plan.subqueries
+        )
+        return CrossDatabaseResult(
+            nl_query=plan.nl_query,
+            plan=plan,
+            subquery_results=subquery_results,
+            rows=[],
+            dataframe=pd.DataFrame(),
+            total_latency_ms=int((time.time() - t0) * 1000),
+            source_attribution={},
+            success=True,
+            dry_run=True,
+        )
+
+    def _execute_single_subquery(
+        self,
+        sq: SubquerySpec,
+    ) -> Tuple[SubqueryExecutionResult, Optional[pd.DataFrame], Optional[str]]:
+        """Execute a single database subquery and wrap its DataFrame result."""
+        sq_t0 = time.time()
+        normalized_sql = normalize_sql(sq.sql).rstrip(";").strip()
+        effective_limit = (
+            min(sq.row_limit, self.default_row_limit) if sq.row_limit is not None else self.default_row_limit
+        )
+        try:
+            conn: DatabaseConnection = self.connection_manager.get_named_connection(sq.database)
+            normalized_sql = _apply_dialect_row_limit(normalized_sql, effective_limit, conn.db_url)
+            rows = execute_sql_query(
+                db_url=conn.db_url,
+                query=normalized_sql,
+                parameters=sq.parameters,
+                engine_name=sq.database,
+            )
+            if effective_limit and len(rows) > effective_limit:
+                rows = rows[:effective_limit]
+            sub_res = SubqueryExecutionResult(
+                database=sq.database,
+                sql=normalized_sql,
+                rows=rows,
+                row_count=len(rows),
+                latency_ms=int((time.time() - sq_t0) * 1000),
+                success=True,
+                alias=sq.alias,
+            )
+            return sub_res, pd.DataFrame(rows), None
+        except Exception as exc:
+            logger.error("Cross-database subquery failed", database=sq.database, error=str(exc))
+            sub_res = SubqueryExecutionResult(
+                database=sq.database,
+                sql=normalized_sql,
+                rows=[],
+                row_count=0,
+                latency_ms=int((time.time() - sq_t0) * 1000),
+                success=False,
+                error=str(exc),
+                alias=sq.alias,
+            )
+            return sub_res, None, str(exc)
+
+    def _run_subqueries(
+        self, subqueries: List[SubquerySpec]
+    ) -> List[Tuple[SubqueryExecutionResult, Optional[pd.DataFrame], Optional[str]]]:
+        """Run subqueries sequentially (<=1) or concurrently across named connections."""
+        if len(subqueries) <= 1:
+            return [self._execute_single_subquery(sq) for sq in subqueries]
+        max_workers = min(len(subqueries), 8)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(self._execute_single_subquery, sq) for sq in subqueries]
+            return [f.result() for f in futures]
+
     def execute_plan(
         self,
         plan: CrossDatabasePlan,
         dry_run: bool = False,
         allow_partial_failures: bool = True,
     ) -> CrossDatabaseResult:
-        """
-        Execute subqueries and combine their intermediate results in memory.
-        """
+        """Execute subqueries and combine their intermediate results in memory."""
         t0 = time.time()
         is_valid, validation_errors = self.validate_plan(plan)
         if not is_valid and not dry_run:
             raise ValidationError(f"Plan validation failed: {'; '.join(validation_errors)}")
+        if dry_run:
+            return self._build_dry_run_result(plan, t0)
 
         subquery_results = SubqueryResultsList()
         source_dfs: Dict[str, pd.DataFrame] = {}
-
-        if dry_run:
-            total_ms = int((time.time() - t0) * 1000)
-            for sq in plan.subqueries:
-                subquery_results.append(
-                    SubqueryExecutionResult(
-                        database=sq.database,
-                        sql=normalize_sql(sq.sql),
-                        rows=[],
-                        row_count=0,
-                        latency_ms=0,
-                        success=True,
-                        error="dry_run",
-                        alias=sq.alias,
-                    )
-                )
-            return CrossDatabaseResult(
-                nl_query=plan.nl_query,
-                plan=plan,
-                subquery_results=subquery_results,
-                rows=[],
-                dataframe=pd.DataFrame(),
-                total_latency_ms=total_ms,
-                source_attribution={},
-                success=True,
-                dry_run=True,
-            )
-
         failed_sources: List[str] = []
 
-        def _execute_single_subquery(
-            sq: SubquerySpec,
-        ) -> Tuple[SubqueryExecutionResult, Optional[pd.DataFrame], Optional[str]]:
-            sq_t0 = time.time()
-            normalized_sql = normalize_sql(sq.sql).rstrip(";").strip()
-            effective_limit = (
-                min(sq.row_limit, self.default_row_limit)
-                if sq.row_limit is not None
-                else self.default_row_limit
-            )
-
-            try:
-                conn: DatabaseConnection = self.connection_manager.get_named_connection(sq.database)
-                normalized_sql = _apply_dialect_row_limit(normalized_sql, effective_limit, conn.db_url)
-                rows = execute_sql_query(
-                    db_url=conn.db_url,
-                    query=normalized_sql,
-                    parameters=sq.parameters,
-                )
-                if effective_limit and len(rows) > effective_limit:
-                    rows = rows[: effective_limit]
-
-                sq_latency = int((time.time() - sq_t0) * 1000)
-                sub_res = SubqueryExecutionResult(
-                    database=sq.database,
-                    sql=normalized_sql,
-                    rows=rows,
-                    row_count=len(rows),
-                    latency_ms=sq_latency,
-                    success=True,
-                    alias=sq.alias,
-                )
-                return sub_res, pd.DataFrame(rows), None
-
-            except Exception as e:
-                sq_latency = int((time.time() - sq_t0) * 1000)
-                logger.error(
-                    "Cross-database subquery failed",
-                    database=sq.database,
-                    error=str(e),
-                )
-                sub_res = SubqueryExecutionResult(
-                    database=sq.database,
-                    sql=normalized_sql,
-                    rows=[],
-                    row_count=0,
-                    latency_ms=sq_latency,
-                    success=False,
-                    error=str(e),
-                    alias=sq.alias,
-                )
-                return sub_res, None, str(e)
-
-        if len(plan.subqueries) <= 1:
-            raw_results = [_execute_single_subquery(sq) for sq in plan.subqueries]
-        else:
-            max_workers = min(len(plan.subqueries), 8)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [executor.submit(_execute_single_subquery, sq) for sq in plan.subqueries]
-                raw_results = [f.result() for f in futures]
-
-        for sq, (sub_res, df, err) in zip(plan.subqueries, raw_results):
+        for sq, (sub_res, df, err) in zip(plan.subqueries, self._run_subqueries(plan.subqueries)):
             subquery_results.append(sub_res)
             if err is not None:
                 failed_sources.append(sq.database)
                 if not allow_partial_failures:
-                    total_ms = int((time.time() - t0) * 1000)
                     return CrossDatabaseResult(
                         nl_query=plan.nl_query,
                         plan=plan,
                         subquery_results=subquery_results,
                         rows=[],
                         dataframe=pd.DataFrame(),
-                        total_latency_ms=total_ms,
+                        total_latency_ms=int((time.time() - t0) * 1000),
                         source_attribution={},
                         success=False,
                         error=f"Subquery for database '{sq.database}' failed: {err}",
                     )
-            else:
-                if df is not None:
-                    source_dfs[sq.database] = df
+            elif df is not None:
+                source_dfs[sq.database] = df
 
         if len(failed_sources) == len(plan.subqueries):
-            total_ms = int((time.time() - t0) * 1000)
             err_msg = "; ".join(f"{s.database}: {s.error}" for s in subquery_results if s.error)
             return CrossDatabaseResult(
                 nl_query=plan.nl_query,
@@ -489,7 +623,7 @@ class CrossDatabaseOrchestrator:
                 subquery_results=subquery_results,
                 rows=[],
                 dataframe=pd.DataFrame(),
-                total_latency_ms=total_ms,
+                total_latency_ms=int((time.time() - t0) * 1000),
                 source_attribution={},
                 success=False,
                 partial_failure=False,
@@ -501,24 +635,80 @@ class CrossDatabaseOrchestrator:
             join_keys=plan.join_keys,
             join_type=plan.join_type,
         )
-
         combined_rows = combined_df.replace({pd.NA: None, float("nan"): None}).to_dict(orient="records")
-
-        total_ms = int((time.time() - t0) * 1000)
         has_partial_failure = len(failed_sources) > 0
-
         return CrossDatabaseResult(
             nl_query=plan.nl_query,
             plan=plan,
             subquery_results=subquery_results,
             rows=combined_rows,
             dataframe=combined_df,
-            total_latency_ms=total_ms,
+            total_latency_ms=int((time.time() - t0) * 1000),
             source_attribution=source_attribution,
             success=True,
             partial_failure=has_partial_failure,
             error=f"Partial failure on sources: {', '.join(failed_sources)}" if has_partial_failure else None,
         )
+
+    @staticmethod
+    def _normalize_source_dfs(source_dfs: Any) -> Tuple[Dict[str, pd.DataFrame], bool]:
+        """Coerce subquery result lists or dicts into ``({source_name: DataFrame}, was_list)``."""
+        if not isinstance(source_dfs, (list, tuple)):
+            return source_dfs, False
+        dfs: Dict[str, pd.DataFrame] = {}
+        for item in source_dfs:
+            db_name = getattr(item, "connection_name", None) or getattr(item, "database", "source")
+            dfs[db_name] = pd.DataFrame(getattr(item, "rows", []))
+        return dfs, True
+
+    @staticmethod
+    def _prepare_source_df(
+        db_name: str,
+        df: pd.DataFrame,
+        join_keys: List[str],
+    ) -> Tuple[pd.DataFrame, List[str]]:
+        """Normalize join-key casing/values and disambiguate non-key columns per source."""
+        if df.empty and df.columns.empty:
+            return df.copy(), []
+        clean = df.copy()
+        new_columns = {}
+        for col in clean.columns:
+            matched_key = next((k for k in join_keys if k.lower() == str(col).lower()), None)
+            if matched_key:
+                new_columns[col] = matched_key
+                if not clean.empty:
+                    clean[col] = clean[col].map(_normalize_join_key)
+            else:
+                new_columns[col] = f"{db_name}_{col}"
+        clean = clean.rename(columns=new_columns)
+        return clean, [new_columns[c] for c in df.columns]
+
+    def _merge_prepared_dfs(
+        self,
+        cleaned_dfs: Dict[str, pd.DataFrame],
+        join_keys: List[str],
+        pd_how: str,
+    ) -> pd.DataFrame:
+        """Merge prepared per-source DataFrames with row-count safety capping."""
+        merged_df: Optional[pd.DataFrame] = None
+        max_combined = getattr(self, "MAX_COMBINED_ROWS", 50000)
+        for df in cleaned_dfs.values():
+            if merged_df is None:
+                merged_df = df
+                continue
+            common_keys = [k for k in join_keys if k in merged_df.columns and k in df.columns]
+            if common_keys:
+                merged_df = pd.merge(merged_df, df, on=common_keys, how=pd_how)
+            else:
+                merged_df = pd.concat([merged_df.reset_index(drop=True), df.reset_index(drop=True)], axis=1)
+            if len(merged_df) > max_combined:
+                logger.warning(
+                    "Cross-database join result exceeded memory threshold; capped to prevent OOM",
+                    row_count=len(merged_df),
+                    max_allowed=max_combined,
+                )
+                merged_df = merged_df.iloc[:max_combined]
+        return merged_df if merged_df is not None else pd.DataFrame()
 
     def _combine_result_sets(
         self,
@@ -534,77 +724,26 @@ class CrossDatabaseOrchestrator:
         and builds column-level source attribution metadata.
         """
         attribution: Dict[str, List[str]] = {}
-        if join_key and not join_keys:
-            join_keys = [join_key]
-        elif not join_keys:
-            join_keys = []
+        resolved_keys = [join_key] if (join_key and not join_keys) else (join_keys or [])
+        normalized_dfs, is_subquery_results = self._normalize_source_dfs(source_dfs)
 
-        is_subquery_results = isinstance(source_dfs, (list, tuple))
-        if is_subquery_results:
-            dfs: Dict[str, pd.DataFrame] = {}
-            for item in source_dfs:
-                db_name = getattr(item, "connection_name", None) or getattr(item, "database", "source")
-                rows = getattr(item, "rows", [])
-                dfs[db_name] = pd.DataFrame(rows)
-            source_dfs = dfs
+        if not normalized_dfs:
+            return ([] if is_subquery_results else pd.DataFrame()), attribution
 
-        if not source_dfs:
-            empty_df = pd.DataFrame()
-            return ([] if is_subquery_results else empty_df), attribution
-
-        if len(source_dfs) == 1:
-            db_name, df = next(iter(source_dfs.items()))
+        if len(normalized_dfs) == 1:
+            db_name, df = next(iter(normalized_dfs.items()))
             cleaned = df.replace({pd.NA: None, float("nan"): None})
             attribution[db_name] = list(cleaned.columns)
             return (cleaned.to_dict(orient="records") if is_subquery_results else cleaned), attribution
 
         cleaned_dfs: Dict[str, pd.DataFrame] = {}
-        for db_name, df in source_dfs.items():
-            if df.empty and df.columns.empty:
-                cleaned_dfs[db_name] = df.copy()
-                attribution[db_name] = []
-                continue
+        for db_name, df in normalized_dfs.items():
+            clean_df, attributed_cols = self._prepare_source_df(db_name, df, resolved_keys)
+            cleaned_dfs[db_name] = clean_df
+            attribution[db_name] = attributed_cols
 
-            clean = df.copy()
-
-            new_columns = {}
-            for col in clean.columns:
-                matched_key = next((k for k in join_keys if k.lower() == str(col).lower()), None)
-                if matched_key:
-                    new_columns[col] = matched_key
-                    if not clean.empty:
-                        clean[col] = clean[col].map(_normalize_join_key)
-                else:
-                    new_columns[col] = f"{db_name}_{col}"
-
-            clean = clean.rename(columns=new_columns)
-            cleaned_dfs[db_name] = clean
-            attribution[db_name] = [new_columns[c] for c in df.columns]
-
-        merged_df: Optional[pd.DataFrame] = None
         pd_how = "outer" if join_type in ("outer", "full") else ("inner" if join_type == "inner" else "left")
-
-        for db_name, df in cleaned_dfs.items():
-            if merged_df is None:
-                merged_df = df
-            else:
-                common_keys = [k for k in join_keys if k in merged_df.columns and k in df.columns]
-                if common_keys:
-                    merged_df = pd.merge(merged_df, df, on=common_keys, how=pd_how)
-                else:
-                    merged_df = pd.concat([merged_df.reset_index(drop=True), df.reset_index(drop=True)], axis=1)
-
-                # Memory protection: prevent explosive cartesian joins from exhausting RAM
-                max_combined = getattr(self, "MAX_COMBINED_ROWS", 50000)
-                if len(merged_df) > max_combined:
-                    logger.warning(
-                        "Cross-database join result exceeded memory threshold; capped to prevent OOM",
-                        row_count=len(merged_df),
-                        max_allowed=max_combined,
-                    )
-                    merged_df = merged_df.iloc[:max_combined]
-
-        final_df = merged_df if merged_df is not None else pd.DataFrame()
+        final_df = self._merge_prepared_dfs(cleaned_dfs, resolved_keys, pd_how)
         final_df = final_df.replace({pd.NA: None, float("nan"): None})
         if is_subquery_results:
             return final_df.to_dict(orient="records"), attribution

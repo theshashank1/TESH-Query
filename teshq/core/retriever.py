@@ -104,6 +104,52 @@ class SchemaRetriever:
         repr_str = f"TABLE {table_name}({cols_str})\n"
         return max(1, len(repr_str) // 4)
 
+    def _select_seed_tables(self, nl_query: str, top_k: int) -> List[str]:
+        """Rank schema tables against ``nl_query`` or fall back to most connected tables."""
+        query_tokens = _tokenize(nl_query)
+        if not query_tokens:
+            logger.debug("No meaningful tokens in query — falling back to most connected tables")
+            return self._graph.most_connected_tables(limit=top_k)
+        scores = {
+            table_name: score
+            for table_name, tf in self._tf.items()
+            if (score := self._cosine_score(query_tokens, tf)) > 0
+        }
+        if not scores:
+            logger.debug("No tables matched query — falling back to most connected tables")
+            return self._graph.most_connected_tables(limit=top_k)
+        return sorted(scores, key=lambda t: scores[t], reverse=True)[:top_k]
+
+    def _expand_fk_neighbors(self, candidates: List[str]) -> List[str]:
+        """Append FK-connected neighbor tables without duplicating seed tables."""
+        expanded: List[str] = list(candidates)
+        for table in candidates:
+            for neighbor in self._graph.neighbors(table):
+                if neighbor not in expanded:
+                    expanded.append(neighbor)
+        return expanded
+
+    def _prune_by_token_budget(self, candidates: List[str], budget_tokens: int) -> List[str]:
+        """Keep ordered candidates within ``budget_tokens``, forcing at least the top table."""
+        selected_tables: List[str] = []
+        current_tokens = 0
+        for table in candidates:
+            table_tokens = self._estimate_table_tokens(table) + 5
+            if current_tokens + table_tokens <= budget_tokens:
+                selected_tables.append(table)
+                current_tokens += table_tokens
+            elif not selected_tables:
+                selected_tables.append(table)
+                current_tokens += table_tokens
+                logger.warning(
+                    f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})"
+                )
+        logger.info(
+            f"Retrieved {len(selected_tables)}/{len(candidates)} tables "
+            f"within budget of {budget_tokens} tokens (est: {current_tokens})"
+        )
+        return selected_tables
+
     def retrieve(
         self,
         nl_query: str,
@@ -124,58 +170,12 @@ class SchemaRetriever:
         Returns:
             Ordered list of table names (most relevant first).
         """
-        query_tokens = _tokenize(nl_query)
-        if not query_tokens:
-            logger.debug("No meaningful tokens in query — falling back to most connected tables")
-            candidates = self._graph.most_connected_tables(limit=top_k)
-        else:
-            scores: Dict[str, float] = {}
-            for table_name, tf in self._tf.items():
-                score = self._cosine_score(query_tokens, tf)
-                if score > 0:
-                    scores[table_name] = score
-
-            if not scores:
-                logger.debug("No tables matched query — falling back to most connected tables")
-                candidates = self._graph.most_connected_tables(limit=top_k)
-            else:
-                candidates = sorted(scores, key=lambda t: scores[t], reverse=True)[:top_k]
-
+        candidates = self._select_seed_tables(nl_query, top_k)
         if expand_neighbors:
-            expanded: List[str] = list(candidates)
-            for table in candidates:
-                for neighbor in self._graph.neighbors(table):
-                    if neighbor not in expanded:
-                        expanded.append(neighbor)
-            candidates = expanded
-
+            candidates = self._expand_fk_neighbors(candidates)
         if budget_tokens is None:
             return candidates
-
-        # Prune candidates to fit within budget_tokens
-        selected_tables: List[str] = []
-        current_tokens = 0
-        for table in candidates:
-            table_tokens = self._estimate_table_tokens(table)
-            # Add some overhead for joins (e.g. 5 tokens per table)
-            table_tokens += 5
-
-            if current_tokens + table_tokens <= budget_tokens:
-                selected_tables.append(table)
-                current_tokens += table_tokens
-            elif not selected_tables:
-                # Force-include at least the first (most relevant) table
-                selected_tables.append(table)
-                current_tokens += table_tokens
-                logger.warning(
-                    f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})"
-                )
-
-        logger.info(
-            f"Retrieved {len(selected_tables)}/{len(candidates)} tables "
-            f"within budget of {budget_tokens} tokens (est: {current_tokens})"
-        )
-        return selected_tables
+        return self._prune_by_token_budget(candidates, budget_tokens)
 
     # ------------------------------------------------------------------
     # Scoring helpers

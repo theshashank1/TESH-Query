@@ -27,6 +27,74 @@ class QueryPlan(BaseModel):
     joins_needed: List[str]
 
 
+_DISALLOWED_SQL_KEYWORDS = {
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE",
+    "MERGE", "UPSERT", "ATTACH", "DETACH", "GRANT", "REVOKE", "EXEC",
+    "EXECUTE", "COPY", "SHUTDOWN", "CALL", "PRAGMA", "VACUUM", "REINDEX",
+}
+_ADMIN_SQL_VERBS = {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
+
+
+def _collect_sql_tokens_with_depth(stmt: Any, token_mod: Any) -> List[tuple]:
+    """Collect non-whitespace/non-comment tokens paired with parenthesis nesting depth."""
+    sig = []
+    depth = 0
+    for tok in stmt.flatten():
+        is_comment = tok.ttype is not None and (
+            tok.ttype in token_mod.Comment or str(tok.ttype).startswith("Token.Comment")
+        )
+        if tok.is_whitespace or is_comment or tok.value == ";":
+            continue
+        val = tok.value or ""
+        if val == "(":
+            sig.append((tok, depth))
+            depth += 1
+        elif val == ")":
+            depth = max(0, depth - 1)
+            sig.append((tok, depth))
+        else:
+            sig.append((tok, depth))
+    return sig
+
+
+def _contains_disallowed_mutation(sig: List[tuple], token_mod: Any) -> bool:
+    """Return True when non-literal tokens include any DDL/DML/admin statement keyword."""
+    kw_types = (token_mod.Keyword, token_mod.Keyword.DDL, token_mod.Keyword.DML, token_mod.Keyword.CTE)
+    for tok, _ in sig:
+        is_literal = tok.ttype is not None and (
+            tok.ttype in token_mod.Literal or str(tok.ttype).startswith("Token.Literal")
+        )
+        if is_literal:
+            continue
+        val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+        if val_u == "REPLACE" and tok.ttype is token_mod.Keyword.DML:
+            return True
+        if val_u in _DISALLOWED_SQL_KEYWORDS and (tok.ttype in kw_types or val_u in _ADMIN_SQL_VERBS):
+            return True
+    return False
+
+
+def _has_read_only_top_verb(sig: List[tuple], token_mod: Any) -> bool:
+    """Verify the top-level SQL statement begins with SELECT, VALUES, or a read-only WITH CTE."""
+    top = [(tok, idx) for idx, (tok, depth) in enumerate(sig) if depth == 0]
+    if not top:
+        return False
+    first_u = (getattr(top[0][0], "normalized", None) or top[0][0].value or "").strip().upper()
+    if first_u in ("SELECT", "VALUES"):
+        return True
+    if first_u != "WITH":
+        return False
+    for tok, depth in sig[1:]:
+        if depth != 0:
+            continue
+        val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+        if val_u in ("SELECT", "VALUES"):
+            return True
+        if tok.ttype in (token_mod.Keyword.DML, token_mod.Keyword.DDL):
+            return False
+    return False
+
+
 class SQLQuery(BaseModel):
     """Structured output from the LLM SQL generator."""
 
@@ -44,70 +112,15 @@ class SQLQuery(BaseModel):
         import sqlparse
         from sqlparse import tokens as T
 
-        parsed = sqlparse.parse(self.query)
-        active_stmts = []
-        for stmt in parsed:
-            sig = []
-            depth = 0
-            for tok in stmt.flatten():
-                if tok.is_whitespace:
-                    continue
-                if tok.ttype is not None and (tok.ttype in T.Comment or str(tok.ttype).startswith("Token.Comment")):
-                    continue
-                if tok.value == ";":
-                    continue
-                val = tok.value or ""
-                if val == "(":
-                    sig.append((tok, depth))
-                    depth += 1
-                elif val == ")":
-                    depth = max(0, depth - 1)
-                    sig.append((tok, depth))
-                else:
-                    sig.append((tok, depth))
-            if sig:
-                active_stmts.append((stmt, sig))
-
-        if len(active_stmts) != 1:
+        active_sigs = [
+            sig for sig in (_collect_sql_tokens_with_depth(stmt, T) for stmt in sqlparse.parse(self.query)) if sig
+        ]
+        if len(active_sigs) != 1:
             return False
-
-        stmt, sig = active_stmts[0]
-
-        # Reject mutating/DDL/DML statements anywhere outside literals/comments
-        disallowed = {
-            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE",
-            "MERGE", "UPSERT", "ATTACH", "DETACH", "GRANT", "REVOKE", "EXEC",
-            "EXECUTE", "COPY", "SHUTDOWN", "CALL", "PRAGMA", "VACUUM", "REINDEX",
-        }
-        for tok, _ in sig:
-            if tok.ttype is not None and (tok.ttype in T.Literal or str(tok.ttype).startswith("Token.Literal")):
-                continue
-            val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
-            if val_u == "REPLACE" and tok.ttype is T.Keyword.DML:
-                return False
-            if val_u in disallowed and (
-                tok.ttype in (T.Keyword, T.Keyword.DDL, T.Keyword.DML, T.Keyword.CTE)
-                or val_u in {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
-            ):
-                return False
-
-        # Find the main top-level verb (skipping leading WITH CTE bodies)
-        top = [(tok, idx) for idx, (tok, depth) in enumerate(sig) if depth == 0]
-        if not top:
+        sig = active_sigs[0]
+        if _contains_disallowed_mutation(sig, T):
             return False
-
-        first_u = (getattr(top[0][0], "normalized", None) or top[0][0].value or "").strip().upper()
-        if first_u in ("SELECT", "VALUES"):
-            return True
-        if first_u == "WITH":
-            for tok, depth in sig[1:]:
-                if depth == 0:
-                    val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
-                    if val_u in ("SELECT", "VALUES"):
-                        return True
-                    if tok.ttype in (T.Keyword.DML, T.Keyword.DDL):
-                        return False
-        return False
+        return _has_read_only_top_verb(sig, T)
 
 
 # ---------------------------------------------------------------------------

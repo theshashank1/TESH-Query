@@ -18,7 +18,7 @@ from getpass import getpass
 import os
 import sys
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 
 from rich import box
@@ -89,11 +89,12 @@ _DB_DEFAULT_PORTS: Dict[str, int] = {
 }
 
 _QUICK_ACTIONS: Tuple[Tuple[str, str], ...] = (
-    ("teshq config --wizard", "Guided setup (DB + AI in 30s)"),
-    ("teshq config --db    ", "Configure database interactively"),
-    ("teshq config --ai    ", "Configure AI provider"),
-    ("teshq config validate", "Test connection & validate"),
-    ("teshq config --help  ", "Show all options & scripting flags"),
+    ("teshq config --wizard     ", "Guided setup (DB + AI in 30s)"),
+    ("teshq config --db         ", "Configure default database interactively"),
+    ("teshq config --db -c NAME ", "Add or update a named database connection"),
+    ("teshq config --ai         ", "Configure AI provider"),
+    ("teshq config validate     ", "Test connection & validate"),
+    ("teshq config --help       ", "Show all options & scripting flags"),
 )
 
 
@@ -229,12 +230,40 @@ def _format_output_dir(output_path: str) -> str:
     return display_output if display_output.endswith("/") else f"{display_output}/"
 
 
+def _resolve_named_connections_row() -> Optional[Tuple[str, str]]:
+    """Summarize registered named multi-DB connections for the config dashboard."""
+    try:
+        from teshq.core.connection import connection_manager
+        conns = connection_manager.list_connections()
+    except Exception:
+        return None
+    if not conns:
+        return None
+    names = [f"{c['name']}*" if c.get("is_default") else c["name"] for c in conns]
+    summary = ", ".join(names[:5])
+    if len(names) > 5:
+        summary += f" (+{len(names) - 5} more)"
+    return (
+        f"[{Colors.SUCCESS}]● {len(conns)} configured[/{Colors.SUCCESS}]",
+        f"[{Colors.TEXT_SECONDARY}]{summary}[/{Colors.TEXT_SECONDARY}]",
+    )
+
+
 def display_config_dashboard() -> None:
     """Render the Slate & Ocean Teal configuration status dashboard."""
     rich_console = _console()
     config, _sources = get_config_with_source()
 
-    db_status, db_detail = _resolve_db_dashboard_row(config.get("DATABASE_URL", ""))
+    raw_db_url = config.get("DATABASE_URL", "")
+    if not raw_db_url:
+        try:
+            from teshq.core.connection import resolve_effective_database_url
+            raw_db_url = resolve_effective_database_url(raw_db_url) or ""
+        except Exception:
+            pass
+
+    db_status, db_detail = _resolve_db_dashboard_row(raw_db_url)
+    named_row = _resolve_named_connections_row()
     ai_status, ai_name, ai_detail = _resolve_ai_dashboard_row(config)
     display_output = _format_output_dir(config.get("OUTPUT_PATH", ".teshq/outputs/"))
 
@@ -250,6 +279,8 @@ def display_config_dashboard() -> None:
     table.add_column("Detail", ratio=1)
 
     table.add_row("Database", db_status, db_detail)
+    if named_row is not None:
+        table.add_row("Connections", named_row[0], named_row[1])
     table.add_row(
         "AI Engine",
         ai_status,
@@ -658,7 +689,12 @@ def configure_ai_interactive() -> Dict[str, Any]:
 #  COMMAND HELPERS FOR `teshq config`
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _handle_wizard_mode(save: bool) -> None:
+def _handle_wizard_mode(
+    save: bool,
+    connection_name: Optional[str] = None,
+    set_as_default: bool = False,
+    description: Optional[str] = None,
+) -> None:
     """Execute interactive quick wizard flow and persist results if enabled."""
     try:
         wizard_config = run_quick_wizard()
@@ -667,7 +703,19 @@ def _handle_wizard_mode(save: bool) -> None:
         if not save:
             warning("Configuration not saved (--no-save specified).")
             return
-        if not save_config(wizard_config):
+        if connection_name and wizard_config.get("DATABASE_URL"):
+            from teshq.core.connection import connection_manager
+            db_url = wizard_config.pop("DATABASE_URL")
+            connection_manager.add_connection(
+                name=connection_name,
+                db_url=db_url,
+                set_as_default=set_as_default,
+                description=description or "",
+                overwrite=True,
+                persist=True,
+            )
+            success(f"Named connection '{connection_name}' saved successfully!")
+        if wizard_config and not save_config(wizard_config):
             error("Could not save configuration.")
             raise typer.Exit(1)
         success("Configuration saved successfully!")
@@ -709,7 +757,10 @@ def _build_db_url_from_flags(
     password = db_password_opt if db_password_opt else getpass("Database password: ")
     host = db_host_opt or "localhost"
     port = db_port_opt or _DB_DEFAULT_PORTS.get(db_type, 5432)
-    return f"{db_type}://{db_user_opt}:{quote_plus(password)}@{host}:{port}/{db_name_opt}"
+    scheme = {"redshift": "redshift+psycopg2", "mssql": "mssql+pymssql", "postgres": "postgresql"}.get(
+        db_type, db_type
+    )
+    return f"{scheme}://{db_user_opt}:{quote_plus(password)}@{host}:{port}/{db_name_opt}"
 
 
 def _resolve_db_updates(
@@ -821,32 +872,51 @@ def _persist_or_preview_updates(
     save: bool,
     config_to_save: Dict[str, Any],
     file_path_options_provided: bool,
+    connection_name: Optional[str] = None,
+    connection_default: bool = False,
+    connection_desc: Optional[str] = None,
 ) -> None:
     """Save gathered configuration updates or display dry-run preview."""
-    if save:
-        with section("Saving Configuration"):
-            if not config_to_save:
-                warning("No new configuration to save.")
-                return
-            if not save_config(config_to_save):
-                error("Some configuration files could not be saved.")
-                raise typer.Exit(1)
-            print_divider("Configuration Complete")
-            success("All configuration saved successfully!")
-            with indent_context():
-                tip("Run your TESH-Query commands to start using the configured settings.")
+    if not save:
+        with section("Configuration Preview"):
+            warning("Configuration not saved (--no-save specified).")
+            if "DATABASE_URL" in config_to_save:
+                if connection_name:
+                    info(f"Named connection '{connection_name}' would be saved.")
+                else:
+                    info("Database URL would be saved.")
+            if "GEMINI_API_KEY" in config_to_save:
+                info("Gemini API configuration would be saved.")
+            if file_path_options_provided:
+                info("File paths would be saved.")
+            if "LOCAL_MODEL_PATH" in config_to_save or config_to_save.get("LLM_PROVIDER") == "local":
+                info("Local GGUF LLM configuration would be saved.")
         return
 
-    with section("Configuration Preview"):
-        warning("Configuration not saved (--no-save specified).")
-        if "DATABASE_URL" in config_to_save:
-            info("Database URL would be saved.")
-        if "GEMINI_API_KEY" in config_to_save:
-            info("Gemini API configuration would be saved.")
-        if file_path_options_provided:
-            info("File paths would be saved.")
-        if "LOCAL_MODEL_PATH" in config_to_save or config_to_save.get("LLM_PROVIDER") == "local":
-            info("Local GGUF LLM configuration would be saved.")
+    with section("Saving Configuration"):
+        if not config_to_save:
+            warning("No new configuration to save.")
+            return
+        updates = dict(config_to_save)
+        if connection_name and updates.get("DATABASE_URL"):
+            from teshq.core.connection import connection_manager
+            db_url = updates.pop("DATABASE_URL")
+            connection_manager.add_connection(
+                name=connection_name,
+                db_url=db_url,
+                set_as_default=connection_default,
+                description=connection_desc or "",
+                overwrite=True,
+                persist=True,
+            )
+            success(f"Named connection '{connection_name}' saved successfully!")
+        if updates and not save_config(updates):
+            error("Some configuration files could not be saved.")
+            raise typer.Exit(1)
+        print_divider("Configuration Complete")
+        success("All configuration saved successfully!")
+        with indent_context():
+            tip("Run your TESH-Query commands to start using the configured settings.")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1024,6 +1094,21 @@ def config(
         help="Full database URL (e.g. postgresql://user:pass@host:port/dbname or sqlite:///path.db)",
         rich_help_panel=PANEL_DB,
     ),
+    connection_name_opt: Optional[str] = typer.Option(
+        None, "--connection", "-c",
+        help="Register or update a named database connection (supports unlimited databases)",
+        rich_help_panel=PANEL_DB,
+    ),
+    connection_default: bool = typer.Option(
+        False, "--default",
+        help="Set --connection as the default named connection",
+        rich_help_panel=PANEL_DB,
+    ),
+    connection_desc: Optional[str] = typer.Option(
+        None, "--description", "--desc",
+        help="Optional description when saving a named --connection",
+        rich_help_panel=PANEL_DB,
+    ),
     db_type_opt: Optional[str] = typer.Option(
         None, "--db-type",
         help=f"Database dialect ({', '.join(SUPPORTED_DBS)})",
@@ -1137,25 +1222,40 @@ def config(
         gemini_opts = gemini_api_key_opt is not None or gemini_model_name_opt != DEFAULT_GEMINI_MODEL
         azure_opts = any([azure_endpoint_opt, azure_deployment_opt, azure_api_version_opt, azure_api_key_opt])
         local_opts = any([local_model_path_opt, local_gpu_layers_opt is not None, local_ctx_opt, local_threads_opt])
+        ai_or_path_req = any([
+            force_configure_ai, force_configure_gemini, force_configure_azure, force_configure_local,
+            path_opts, gemini_opts, azure_opts, local_opts, llm_provider_opt,
+        ])
+        effective_force_db = force_configure_db or (
+            bool(connection_name_opt) and not db_opts and not ai_or_path_req and not wizard
+        )
         interactive_req = any([
-            force_configure_db, force_configure_ai, force_configure_gemini,
+            effective_force_db, force_configure_ai, force_configure_gemini,
             force_configure_azure, force_configure_local, wizard,
         ])
 
-        has_any_action = any([db_opts, path_opts, gemini_opts, azure_opts, local_opts, interactive_req, llm_provider_opt])
+        has_any_action = any([
+            db_opts, path_opts, gemini_opts, azure_opts, local_opts,
+            interactive_req, llm_provider_opt, connection_name_opt,
+        ])
         if show_status or not has_any_action:
             display_config_dashboard()
             raise typer.Exit(0)
 
         if wizard:
-            _handle_wizard_mode(save)
+            _handle_wizard_mode(
+                save,
+                connection_name=connection_name_opt,
+                set_as_default=connection_default,
+                description=connection_desc,
+            )
             raise typer.Exit(0)
 
         clear_screen()
         print_header("TESHQ CONFIGURATION", "Database & LLM Setup")
 
         updates = _gather_config_updates(
-            force_configure_db, force_configure_ai, force_configure_gemini,
+            effective_force_db, force_configure_ai, force_configure_gemini,
             force_configure_azure, force_configure_local,
             db_url, db_opts, (db_type_opt, db_user_opt, db_password_opt, db_host_opt, db_port_opt, db_name_opt),
             gemini_opts, gemini_api_key_opt, gemini_model_name_opt,
@@ -1163,7 +1263,14 @@ def config(
             local_opts, local_model_path_opt, local_gpu_layers_opt, local_ctx_opt, local_threads_opt,
             llm_provider_opt, output_file_path, file_store_path,
         )
-        _persist_or_preview_updates(save, updates, path_opts)
+        _persist_or_preview_updates(
+            save,
+            updates,
+            path_opts,
+            connection_name=connection_name_opt,
+            connection_default=connection_default,
+            connection_desc=connection_desc,
+        )
 
     except typer.Exit:
         raise
@@ -1239,13 +1346,71 @@ def _assess_readiness(config_data: Dict[str, Any]) -> None:
         warning("Consider addressing warnings for optimal production setup")
 
 
+def _validate_named_connections(conn_names: list[str]) -> None:
+    """Run live URL + connectivity checks across requested named connections."""
+    from teshq.core.connection import connection_manager
+
+    failures: list[str] = []
+    with section("Named Multi-Database Connectivity"):
+        for conn_name in conn_names:
+            try:
+                named = connection_manager.get_named_connection(conn_name)
+            except KeyError as exc:
+                error(f"• {conn_name}: {exc}")
+                failures.append(conn_name)
+                continue
+            db_start = time.time()
+            is_connected, message = ConfigValidator.validate_database_connection(named.db_url)
+            db_ms = (time.time() - db_start) * 1000
+            if is_connected:
+                success(f"• {conn_name} ({named.dialect}): {message} ({db_ms:.0f}ms)")
+            else:
+                error(f"• {conn_name} ({named.dialect}): {message}")
+                failures.append(conn_name)
+    if failures:
+        tip("Inspect or fix failing connections with 'teshq db connection list' / 'teshq config --db -c <name>'")
+        raise typer.Exit(1)
+
+
+def _resolve_validation_target_config(
+    config_data: Dict[str, Any],
+    connection: Optional[str],
+    all_connections: bool,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Resolve config dict and explicit named connections for validation."""
+    from teshq.core.connection import connection_manager, parse_connection_names, resolve_effective_database_url
+
+    effective = dict(config_data or {})
+    explicit_conns: List[str] = []
+    if connection or all_connections:
+        explicit_conns = parse_connection_names(connection, all_connections=all_connections)
+
+    if not effective.get("DATABASE_URL"):
+        fallback_url = resolve_effective_database_url()
+        if explicit_conns and not fallback_url:
+            fallback_url = connection_manager.get_named_connection(explicit_conns[0]).db_url
+        if fallback_url:
+            effective["DATABASE_URL"] = fallback_url
+    return effective, explicit_conns
+
+
 @app.command(name="validate", help="Validate current configuration for production readiness")
-def validate_config() -> None:
+def validate_config(
+    connection: Optional[str] = typer.Option(
+        None, "--connection", "-c",
+        help="Validate specific named database connection(s) (comma-separated).",
+    ),
+    all_connections: bool = typer.Option(
+        False, "--all-connections", "--all",
+        help="Validate all configured named database connections in addition to global settings.",
+    ),
+) -> None:
     """Validate the current configuration for production deployment."""
     try:
         with section("Configuration Validation"):
             info("Checking configuration for production readiness...")
-            config_data, _sources = get_config_with_source()
+            raw_config, _sources = get_config_with_source()
+            config_data, explicit_conns = _resolve_validation_target_config(raw_config, connection, all_connections)
             if not config_data:
                 error("No configuration found")
                 tip("Run 'teshq config --db' or 'teshq config --wizard' to set up configuration")
@@ -1260,7 +1425,9 @@ def validate_config() -> None:
                 tip("Run 'teshq config --wizard' to fix configuration issues")
                 raise typer.Exit(1)
 
-            if "DATABASE_URL" in config_data:
+            if explicit_conns:
+                _validate_named_connections(explicit_conns)
+            elif "DATABASE_URL" in config_data:
                 _validate_live_database(config_data["DATABASE_URL"])
 
             _validate_live_llm(config_data)

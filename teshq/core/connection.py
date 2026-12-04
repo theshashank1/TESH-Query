@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
@@ -33,6 +33,80 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "auth_token", "api_key", "apikey", "client_secret", "private_key",
     "private_key_passphrase", "passphrase", "pat", "credentials", "key",
 })
+
+
+def _has_env_placeholder(url: str) -> bool:
+    """Return True if *url* already references an explicit ${ENV_VAR} template."""
+    return bool(re.search(r"\$\{[A-Za-z0-9_]+(?::-[^}]*)?\}", url or ""))
+
+
+def _connection_secret_key(name: str) -> str:
+    """Build the environment variable key used to store a named connection's secret URL."""
+    return f"TESHQ_DB_{name.upper().replace('-', '_')}_URL"
+
+
+def _dispose_matching_engines(engines: Dict[str, Engine], name: str, db_url: Optional[str] = None) -> None:
+    """Dispose and remove cached SQLAlchemy engines belonging to *name* (or *db_url*)."""
+    to_dispose = [
+        k for k in list(engines.keys())
+        if k.startswith(f"{name}:") or k == name or (db_url and k == db_url)
+    ]
+    for k in to_dispose:
+        try:
+            engines[k].dispose()
+            logger.info("Disposed engine for connection", engine_name=name)
+        except Exception as e:
+            logger.warning("Error disposing engine", error=str(e), engine_name=name)
+        engines.pop(k, None)
+
+
+def _coerce_dialect(raw_dialect: Any, resolved_url: str) -> Any:
+    """Normalize a serialized dialect name or URL to SQLDialect when possible."""
+    from teshq.core.dialect import SQLDialect
+
+    if isinstance(raw_dialect, SQLDialect):
+        return raw_dialect
+    if isinstance(raw_dialect, str) and raw_dialect.strip():
+        candidate = raw_dialect.strip()
+        for member in SQLDialect:
+            if member.value.lower() == candidate.lower() or member.name.lower() == candidate.lower():
+                return member
+    return detect_dialect(resolved_url)
+
+
+def _has_sensitive_credentials(url_obj: Any) -> bool:
+    """Return True when a parsed URL contains a password or sensitive query credential."""
+    if getattr(url_obj, "password", None):
+        return True
+    query = getattr(url_obj, "query", None) or {}
+    return any(str(k).lower() in _SENSITIVE_QUERY_KEYS for k in query)
+
+
+def _atomic_write_yaml(dest: Path, content: str) -> None:
+    """Write *content* atomically to *dest* with 0o600 permissions, cleaning temp files on failure."""
+    temp_file = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    try:
+        temp_file.write_text(content, encoding="utf-8")
+        try:
+            os.chmod(temp_file, 0o600)
+        except Exception:
+            pass
+        os.replace(temp_file, dest)
+    except Exception:
+        if temp_file.exists():
+            try:
+                temp_file.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _resolve_sqlite_url_if_needed(url: str) -> str:
+    """Recover missing leading slash on POSIX SQLite URLs without breaking existing relative paths."""
+    if url.lower().startswith("sqlite"):
+        from teshq.core.connectors import SQLiteConnector
+        return SQLiteConnector().normalize_url(url)
+    return url
 
 
 def mask_database_url(url_or_text: str) -> str:
@@ -184,9 +258,32 @@ class ConnectionManager:
         if auto_load:
             self._load_saved_connections()
 
+    @staticmethod
+    def _record_pool_checkout(dbapi_connection, connection_proxy, engine_name: str) -> None:
+        """Record checkout metrics safely without propagating pool state errors."""
+        metrics.increment_counter("db_checkouts_total", tags={"engine": engine_name})
+        if dbapi_connection is None:
+            return
+        try:
+            pool = connection_proxy._pool
+            metrics.set_gauge("db_pool_connections", pool.size(), tags={"engine": engine_name})
+            metrics.set_gauge("db_pool_checkedout", pool.checkedout(), tags={"engine": engine_name})
+        except Exception:
+            pass  # Never crash the CLI due to metrics
+
+    @staticmethod
+    def _record_pool_checkin(dbapi_connection, connection_record, engine_name: str) -> None:
+        """Record checkin metrics safely without propagating pool state errors."""
+        if dbapi_connection is None:
+            return
+        try:
+            pool = connection_record._pool
+            metrics.set_gauge("db_pool_checkedin", pool.checkedin(), tags={"engine": engine_name})
+        except Exception:
+            pass  # Never crash the CLI due to metrics
+
     def _setup_metrics_listeners(self, engine: Engine, engine_name: str):
         """Set up event listeners for metrics for a given engine's pool."""
-        # Prevent double-registering if get_engine is called multiple times for the same engine
         if getattr(engine, "_metrics_listeners_installed", False):
             return
 
@@ -196,27 +293,11 @@ class ConnectionManager:
 
         @event.listens_for(engine.pool, "checkout")
         def checkout(dbapi_connection, connection_record, connection_proxy):
-            metrics.increment_counter("db_checkouts_total", tags={"engine": engine_name})
-            # dbapi_connection can be None when a failed connection is being cleaned up
-            if dbapi_connection is None:
-                return
-            try:
-                pool = connection_proxy._pool
-                metrics.set_gauge("db_pool_connections", pool.size(), tags={"engine": engine_name})
-                metrics.set_gauge("db_pool_checkedout", pool.checkedout(), tags={"engine": engine_name})
-            except Exception:
-                pass  # Never crash the CLI due to metrics
+            self._record_pool_checkout(dbapi_connection, connection_proxy, engine_name)
 
         @event.listens_for(engine.pool, "checkin")
         def checkin(dbapi_connection, connection_record):
-            # dbapi_connection is None when SQLAlchemy cleans up after a failed checkout
-            if dbapi_connection is None:
-                return
-            try:
-                pool = connection_record._pool
-                metrics.set_gauge("db_pool_checkedin", pool.checkedin(), tags={"engine": engine_name})
-            except Exception:
-                pass  # Never crash the CLI due to metrics
+            self._record_pool_checkin(dbapi_connection, connection_record, engine_name)
 
         @event.listens_for(engine.pool, "soft_invalidate")
         def soft_invalidate(dbapi_connection, connection_record, exception):
@@ -326,42 +407,45 @@ class ConnectionManager:
             }
 
     @staticmethod
-    def _set_query_timeout(connection, database_url: str, timeout_seconds: int) -> None:
-        """Set a per-connection query timeout using dialect-appropriate SQL.
-
-        Args:
-            connection: Active SQLAlchemy connection.
-            database_url: Database URL (used for dialect detection).
-            timeout_seconds: Maximum query execution time in seconds.
-        """
-        from teshq.core.connectors import UnifiedDatabaseConnector
-        db_type = UnifiedDatabaseConnector.detect_database_type(database_url)
+    def _build_timeout_statement(db_type: str, database_url: str, timeout_seconds: int) -> Optional[str]:
+        """Build dialect-specific timeout SQL statement when supported via SQL."""
         timeout_ms = timeout_seconds * 1000
+        if db_type in ("postgresql", "cockroachdb", "redshift"):
+            return f"SET statement_timeout = {timeout_ms}"
+        if db_type == "mysql":
+            scheme_prefix = database_url.split("://", 1)[0].lower()
+            if "mariadb" in scheme_prefix.split("+"):
+                return f"SET SESSION max_statement_time = {int(timeout_seconds)}"
+            return f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}"
+        if db_type == "snowflake":
+            return f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(timeout_seconds)}"
+        return None
 
+    @staticmethod
+    def _apply_mssql_timeout(connection, timeout_seconds: int) -> None:
+        """Apply DBAPI timeout attribute on SQL Server connections when exposed."""
         try:
-            if db_type in ("postgresql", "cockroachdb", "redshift"):
-                connection.execute(text(f"SET statement_timeout = {timeout_ms}"))
-            elif db_type == "mysql":
-                scheme_prefix = database_url.split("://", 1)[0].lower()
-                if "mariadb" in scheme_prefix.split("+"):
-                    # MariaDB 10.1.1+ uses max_statement_time in seconds
-                    connection.execute(text(f"SET SESSION max_statement_time = {int(timeout_seconds)}"))
-                else:
-                    # MAX_EXECUTION_TIME is in milliseconds (MySQL 5.7.8+)
-                    connection.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}"))
-            elif db_type == "mssql":
-                # Apply query_timeout through the SQL Server driver's mechanism
-                try:
-                    dbapi_conn = connection.connection.dbapi_connection
-                    if hasattr(dbapi_conn, "timeout"):
-                        dbapi_conn.timeout = timeout_seconds
-                except Exception:
-                    logger.debug("Query timeout configuration not supported on this MSSQL connection")
-            elif db_type == "snowflake":
-                connection.execute(text(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(timeout_seconds)}"))
-            # Engines like databricks, bigquery, trino, presto, athena, clickhouse,
-            # oracle, sqlite, duckdb, delta, lakehouse, and cassandra do not accept
-            # PostgreSQL SET statement_timeout and are skipped to avoid failed round-trips.
+            dbapi_conn = connection.connection.dbapi_connection
+            if hasattr(dbapi_conn, "timeout"):
+                dbapi_conn.timeout = timeout_seconds
+        except Exception:
+            logger.debug("Query timeout configuration not supported on this MSSQL connection")
+
+    @staticmethod
+    def _set_query_timeout(connection, database_url: str, timeout_seconds: int) -> None:
+        """Set a per-connection query timeout using dialect-appropriate SQL or DBAPI."""
+        from teshq.core.connectors import UnifiedDatabaseConnector
+
+        db_type = UnifiedDatabaseConnector.detect_database_type(database_url)
+        if db_type == "mssql":
+            ConnectionManager._apply_mssql_timeout(connection, timeout_seconds)
+            return
+
+        stmt = ConnectionManager._build_timeout_statement(db_type, database_url, timeout_seconds)
+        if not stmt:
+            return
+        try:
+            connection.execute(text(stmt))
         except SQLAlchemyError:
             try:
                 connection.rollback()
@@ -514,6 +598,29 @@ class ConnectionManager:
     # Named Connection Management
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _validate_connection_inputs(name: str, db_url: str) -> Tuple[str, str, str]:
+        """Validate name/URL inputs and return (normalized_name, raw_url, resolved_url)."""
+        if not name or not isinstance(name, str):
+            raise ValueError("Connection name must be a non-empty string.")
+        normalized_name = name.strip()
+        if not re.match(r"^[a-zA-Z0-9_-]+$", normalized_name):
+            raise ValueError(
+                f"Invalid connection name '{normalized_name}'. Use letters, numbers, hyphens, and underscores."
+            )
+        if not db_url or not isinstance(db_url, str):
+            raise ValueError("Database URL must be a non-empty string.")
+
+        raw_url = db_url.strip()
+        resolved_url = _resolve_sqlite_url_if_needed(expand_connection_url(raw_url))
+        try:
+            make_url(resolved_url)
+        except Exception as e:
+            raise ValueError(
+                f"Invalid database URL for connection '{normalized_name}': {mask_database_url(resolved_url)}"
+            ) from e
+        return normalized_name, raw_url, resolved_url
+
     def add_connection(
         self,
         name: str,
@@ -526,49 +633,20 @@ class ConnectionManager:
     ) -> DatabaseConnection:
         """Add and register a named database connection."""
         is_default = is_default or set_as_default
-        if not name or not isinstance(name, str):
-            raise ValueError("Connection name must be a non-empty string.")
-
-        name = name.strip()
-        if not re.match(r"^[a-zA-Z0-9_-]+$", name):
-            raise ValueError(f"Invalid connection name '{name}'. Use letters, numbers, hyphens, and underscores.")
-
-        if name in self._connections and not overwrite:
-            raise ValueError(f"Connection '{name}' already exists. Pass overwrite=True to replace it.")
-
-        if not db_url or not isinstance(db_url, str):
-            raise ValueError("Database URL must be a non-empty string.")
-
-        raw_url = db_url.strip()
-        resolved_url = expand_connection_url(raw_url)
-
-        try:
-            make_url(resolved_url)
-        except Exception as e:
-            raise ValueError(f"Invalid database URL for connection '{name}': {mask_database_url(resolved_url)}") from e
+        name, raw_url, resolved_url = self._validate_connection_inputs(name, db_url)
 
         with self._lock:
-            # If overwriting, dispose existing engine(s)
+            if name in self._connections and not overwrite:
+                raise ValueError(f"Connection '{name}' already exists. Pass overwrite=True to replace it.")
             if name in self._connections:
-                to_dispose = [k for k in list(self._engines.keys()) if k.startswith(f"{name}:") or k == name]
-                for k in to_dispose:
-                    try:
-                        self._engines[k].dispose()
-                    except Exception:
-                        pass
-                    del self._engines[k]
+                _dispose_matching_engines(self._engines, name, self._connections[name].db_url)
 
             dialect = detect_dialect(resolved_url)
-
-            # Handle default flag
-            if is_default or not self._connections:
+            if is_default or not self._connections or not self._default_connection_name:
                 for c in self._connections.values():
                     c.is_default = False
                 is_default = True
                 self._default_connection_name = name
-            elif not self._default_connection_name:
-                self._default_connection_name = name
-                is_default = True
 
             conn = DatabaseConnection(
                 name=name,
@@ -625,10 +703,6 @@ class ConnectionManager:
             if name in self._connections:
                 return self._connections[name]
 
-            # Check if requested name is "default" and can be resolved
-            if name == "default":
-                return self.get_named_connection(None)
-
             available = list(self._connections.keys())
             raise KeyError(f"Database connection '{name}' not found. Available connections: {available}")
 
@@ -650,20 +724,7 @@ class ConnectionManager:
                 raise KeyError(f"Connection '{name}' not found.")
 
             conn = self._connections[name]
-            db_url = conn.db_url
-
-            # Dispose of engine(s) associated with this connection or URL
-            to_dispose = [
-                k for k in list(self._engines.keys())
-                if k.startswith(f"{name}:") or k == name or k == db_url
-            ]
-            for k in to_dispose:
-                try:
-                    self._engines[k].dispose()
-                    logger.info("Disposed engine for removed connection", engine_name=name)
-                except Exception as e:
-                    logger.warning("Error disposing engine", error=str(e), engine_name=name)
-                self._engines.pop(k, None)
+            _dispose_matching_engines(self._engines, name, conn.db_url)
 
             del self._connections[name]
 
@@ -673,6 +734,8 @@ class ConnectionManager:
                     self._connections[self._default_connection_name].is_default = True
 
             if persist:
+                from teshq.config.secrets import save_secrets
+                save_secrets({_connection_secret_key(name): None})
                 self.save_connections()
             return True
 
@@ -703,47 +766,53 @@ class ConnectionManager:
         """Save registered named connections to YAML configuration file."""
         import yaml
         from teshq.config.secrets import save_secrets
+
         dest = file_path or CONNECTIONS_FILE
         ensure_teshq_dir()
         try:
-            data = {"connections": {}, "default_connection": self._default_connection_name}
-            secrets_to_save: Dict[str, Optional[str]] = {}
+            with self._lock:
+                data = {"connections": {}, "default_connection": self._default_connection_name}
+                secrets_to_save: Dict[str, Optional[str]] = {}
 
-            for name, conn in self._connections.items():
-                url_to_store = conn.raw_url or conn.db_url
-                try:
-                    u = make_url(conn.db_url)
-                    if u.password and not ("${" in url_to_store or "$" in url_to_store):
-                        secret_key = f"TESHQ_DB_{name.upper().replace('-', '_')}_URL"
-                        secrets_to_save[secret_key] = conn.db_url
-                        url_to_store = f"${{{secret_key}}}"
-                except Exception:
-                    pass
+                for name, conn in self._connections.items():
+                    url_to_store = conn.raw_url or conn.db_url
+                    try:
+                        u = make_url(conn.db_url)
+                        if _has_sensitive_credentials(u) and not _has_env_placeholder(url_to_store):
+                            secret_key = _connection_secret_key(name)
+                            secrets_to_save[secret_key] = conn.db_url
+                            url_to_store = f"${{{secret_key}}}"
+                    except Exception:
+                        pass
 
-                dialect_str = conn.dialect.value if hasattr(conn.dialect, "value") else str(conn.dialect)
-                data["connections"][name] = {
-                    "db_url": url_to_store,
-                    "dialect": dialect_str,
-                    "is_default": conn.is_default,
-                    "description": conn.description,
-                    "created_at": conn.created_at,
-                }
+                    dialect_str = conn.dialect.value if hasattr(conn.dialect, "value") else str(conn.dialect)
+                    data["connections"][name] = {
+                        "db_url": url_to_store,
+                        "dialect": dialect_str,
+                        "is_default": conn.is_default,
+                        "description": conn.description,
+                        "created_at": conn.created_at,
+                    }
 
             if secrets_to_save:
                 save_secrets(secrets_to_save)
 
-            # Atomic write with 0o600 permissions to prevent file corruption or race conditions
-            temp_file = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-            temp_file.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-            try:
-                os.chmod(temp_file, 0o600)
-            except Exception:
-                pass
-            os.replace(temp_file, dest)
+            _atomic_write_yaml(dest, yaml.safe_dump(data, sort_keys=False))
             return True
         except Exception as e:
             logger.error("Failed to save connections to file", error=str(e), path=str(dest))
             return False
+
+    def _finalize_loaded_defaults(self, default_conn: Optional[str]) -> None:
+        """Ensure exactly one loaded connection is marked as default."""
+        if default_conn and default_conn in self._connections:
+            self._default_connection_name = default_conn
+        elif self._connections:
+            flagged = next((n for n, c in self._connections.items() if c.is_default), None)
+            self._default_connection_name = flagged or next(iter(self._connections.keys()))
+
+        for n, c in self._connections.items():
+            c.is_default = (n == self._default_connection_name)
 
     def _load_saved_connections(self, file_path: Optional[Path] = None) -> None:
         """Load saved named connections from YAML configuration file."""
@@ -755,32 +824,24 @@ class ConnectionManager:
             raw = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
             conns = raw.get("connections", {})
             default_conn = raw.get("default_connection")
+            has_named_default = bool(default_conn and default_conn in conns)
             for name, item in conns.items():
                 raw_url = item.get("db_url", "")
-                resolved_url = expand_connection_url(raw_url)
+                resolved_url = _resolve_sqlite_url_if_needed(expand_connection_url(raw_url))
                 if not resolved_url:
                     continue
-                dialect = item.get("dialect") or detect_dialect(resolved_url)
-                is_def = item.get("is_default", False) or (name == default_conn)
+                dialect = _coerce_dialect(item.get("dialect"), resolved_url)
+                is_def = (name == default_conn) if has_named_default else bool(item.get("is_default", False))
                 self._connections[name] = DatabaseConnection(
                     name=name,
                     db_url=resolved_url,
                     dialect=dialect,
                     is_default=is_def,
-                    description=item.get("description", ""),
+                    description=item.get("description", "") or "",
                     created_at=item.get("created_at", time.time()),
                     raw_url=raw_url,
                 )
-            if default_conn and default_conn in self._connections:
-                self._default_connection_name = default_conn
-            elif self._connections:
-                for n, c in self._connections.items():
-                    if c.is_default:
-                        self._default_connection_name = n
-                        break
-                if not self._default_connection_name:
-                    self._default_connection_name = next(iter(self._connections.keys()))
-                    self._connections[self._default_connection_name].is_default = True
+            self._finalize_loaded_defaults(default_conn)
         except Exception as e:
             logger.warning("Failed to load connections configuration", error=str(e), path=str(src))
 
@@ -788,28 +849,34 @@ class ConnectionManager:
         """Get connection pool information for monitoring."""
         prefix = f"{engine_name}:"
         found_engine = None
-        for key, engine in self._engines.items():
-            if key.startswith(prefix) or key == engine_name:
-                found_engine = engine
-                break
+        with self._lock:
+            for key, engine in self._engines.items():
+                if key.startswith(prefix) or key == engine_name:
+                    found_engine = engine
+                    break
 
         if not found_engine:
             return {"status": "not_connected"}
 
         pool = found_engine.pool
-
-        if isinstance(pool, StaticPool):
-            return {"status": "connected", "pool_class": "StaticPool"}
-
-        return {
+        info: Dict[str, Any] = {
             "status": "connected",
-            "pool_class": "QueuePool",
-            "pool_size": pool.size(),
-            "checked_in": pool.checkedin(),
-            "checked_out": pool.checkedout(),
-            "overflow": pool.overflow(),
-            "invalidated": pool.invalidated(),
+            "pool_class": type(pool).__name__,
         }
+        if not isinstance(pool, QueuePool):
+            return info
+
+        for output_key, attr_name in (
+            ("pool_size", "size"),
+            ("checked_in", "checkedin"),
+            ("checked_out", "checkedout"),
+            ("overflow", "overflow"),
+            ("invalidated", "invalidated"),
+        ):
+            metric = getattr(pool, attr_name, None)
+            if callable(metric):
+                info[output_key] = metric()
+        return info
 
     def close_all_connections(self):
         """Close all database connections and engines."""
@@ -862,5 +929,58 @@ def get_db_connection(database_url: str):
         yield conn
 
 
-def execute_query_with_pooling(database_url: str, query: str, parameters: Optional[Dict[str, Any]] = None):
-    return connection_manager.execute_query_with_timeout(database_url, query, parameters)
+def parse_connection_names(
+    connection_specs: Optional[Any],
+    all_connections: bool = False,
+    manager: Optional[ConnectionManager] = None,
+) -> List[str]:
+    """Expand repeatable/comma-separated -c names or --all-connections into ordered unique names."""
+    mgr = manager or connection_manager
+    if all_connections:
+        conns = mgr.list_connections()
+        names = [c["name"] if isinstance(c, dict) else getattr(c, "name", str(c)) for c in conns]
+        if not names:
+            raise KeyError("No named connections configured. Add one with 'teshq db connection add <name> <db_url>'.")
+        return names
+
+    if not connection_specs:
+        return []
+
+    raw_items = [connection_specs] if isinstance(connection_specs, str) else list(connection_specs)
+    seen = set()
+    parsed: List[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            clean = part.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                parsed.append(clean)
+    return parsed
+
+
+def resolve_effective_database_url(
+    configured_url: Optional[str] = None,
+    manager: Optional[ConnectionManager] = None,
+) -> Optional[str]:
+    """Return configured URL or fall back to the default named connection URL."""
+    if configured_url:
+        return configured_url
+    mgr = manager or connection_manager
+    try:
+        return mgr.get_named_connection(None).db_url or None
+    except Exception:
+        return None
+
+
+def execute_query_with_pooling(
+    database_url: str,
+    query: str,
+    parameters: Optional[Dict[str, Any]] = None,
+    engine_name: str = "default",
+):
+    return connection_manager.execute_query_with_timeout(
+        database_url,
+        query,
+        parameters,
+        engine_name=engine_name,
+    )

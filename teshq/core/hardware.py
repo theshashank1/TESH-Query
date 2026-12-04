@@ -26,53 +26,51 @@ class HardwareProfile:
     recommended_n_ctx: int         # Recommended context length (e.g. 2048, 4096)
 
 
+def _read_linux_proc_meminfo() -> Tuple[float, float]:
+    """Read total and available RAM in GB from ``/proc/meminfo``."""
+    total_gb, available_gb = 8.0, 4.0
+    with open("/proc/meminfo", "r") as fh:
+        for line in fh:
+            if line.startswith("MemTotal:"):
+                total_gb = int(line.split()[1]) / (1024 * 1024)
+            elif line.startswith("MemAvailable:"):
+                available_gb = int(line.split()[1]) / (1024 * 1024)
+    return total_gb, available_gb
+
+
+def _read_os_ram_info() -> Tuple[float, float]:
+    """Query OS-specific physical RAM metrics when ``psutil`` is unavailable."""
+    if sys.platform == "win32":
+        out = subprocess.check_output(
+            ["wmic", "ComputerSystem", "get", "TotalPhysicalMemory"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            stripped = line.strip()
+            if stripped.isdigit():
+                total_gb = int(stripped) / (1024 ** 3)
+                return total_gb, total_gb * 0.5
+        return 8.0, 4.0
+    if sys.platform == "darwin":
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL)
+        total_gb = int(out.strip()) / (1024 ** 3)
+        return total_gb, total_gb * 0.5
+    return _read_linux_proc_meminfo()
+
+
 def _get_ram_info() -> Tuple[float, float]:
     """Get total and available RAM in GB with cross-platform fallbacks."""
-    total_gb = 8.0  # Safe defaults
-    available_gb = 4.0
-
-    # Try importing psutil if installed
     try:
         import psutil
         mem = psutil.virtual_memory()
         return mem.total / (1024 ** 3), mem.available / (1024 ** 3)
     except ImportError:
         pass
-
     try:
-        if sys.platform == "win32":
-            # Use systeminfo or wmic on Windows
-            out = subprocess.check_output(
-                ["wmic", "ComputerSystem", "get", "TotalPhysicalMemory"],
-                text=True, stderr=subprocess.DEVNULL
-            )
-            for line in out.splitlines():
-                if line.strip() and line.strip().isdigit():
-                    total_bytes = int(line.strip())
-                    total_gb = total_bytes / (1024 ** 3)
-                    available_gb = total_gb * 0.5  # Guestimate 50% available
-                    break
-        elif sys.platform == "darwin":
-            # macOS sysctl
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL)
-            total_bytes = int(out.strip())
-            total_gb = total_bytes / (1024 ** 3)
-            # Find free pages via vm_stat if possible
-            available_gb = total_gb * 0.5
-        else:
-            # Linux /proc/meminfo
-            with open("/proc/meminfo", "r") as f:
-                for line in f:
-                    if line.startswith("MemTotal:"):
-                        total_kb = int(line.split()[1])
-                        total_gb = total_kb / (1024 * 1024)
-                    elif line.startswith("MemAvailable:"):
-                        avail_kb = int(line.split()[1])
-                        available_gb = avail_kb / (1024 * 1024)
+        return _read_os_ram_info()
     except Exception:
-        pass
-
-    return total_gb, available_gb
+        return 8.0, 4.0
 
 
 def _detect_gpu() -> Tuple[Optional[str], int, str]:

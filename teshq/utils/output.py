@@ -371,8 +371,10 @@ class QueryResult:
 
     def to_parquet(self, path: Union[str, Path], **kwargs: Any) -> str:
         """Export results to an Apache Parquet file."""
+        from teshq.utils.save import save_to_parquet
+
         target = str(path)
-        self.dataframe.to_parquet(target, index=False, **kwargs)
+        save_to_parquet(self.dataframe, target, index=False, **kwargs)
         return target
 
     def to_jsonl(self, path: Union[str, Path]) -> str:

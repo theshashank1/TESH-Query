@@ -137,10 +137,17 @@ class BenchmarkRunner:
     """
     Orchestrates running a set of SQL benchmarks.
     """
-    def __init__(self, questions_path: str, db_url: Optional[str] = None, provider: Optional[str] = None):
+    def __init__(
+        self,
+        questions_path: str,
+        db_url: Optional[str] = None,
+        provider: Optional[str] = None,
+        connection_name: Optional[str] = None,
+    ):
         self.questions_path = questions_path
         self.db_url = db_url
         self.provider = provider
+        self.connection_name = connection_name
         self.items: List[BenchmarkItem] = []
         self._load_questions()
 
@@ -226,7 +233,13 @@ class BenchmarkRunner:
         results: List[BenchmarkResult] = []
 
         # Initialize engine
-        engine = TeshEngine(db_url=self.db_url, provider=self.provider)
+        engine = TeshEngine(
+            db_url=self.db_url,
+            provider=self.provider,
+            connection_name=self.connection_name,
+        )
+        exec_db_url = engine._db_url or self.db_url
+        exec_engine_name = self.connection_name or "default"
 
         logger.info(f"Starting benchmark run with {len(self.items)} items against provider: {engine._provider}")
 
@@ -244,7 +257,7 @@ class BenchmarkRunner:
             try:
                 # 1. Generate SQL
                 t0 = time.time()
-                query_res = engine.query(item.question, dry_run=True)
+                query_res = engine.query(item.question, dry_run=True, connection=self.connection_name)
                 latency = (time.time() - t0) * 1000
 
                 generated_sql = query_res.sql
@@ -256,9 +269,18 @@ class BenchmarkRunner:
                 exact_match = (normalize_sql_string(generated_sql) == normalize_sql_string(item.reference_sql))
 
                 # 3. Check execution match
-                ref_rows = execute_sql_query(db_url=self.db_url, query=item.reference_sql)
+                ref_rows = execute_sql_query(
+                    db_url=exec_db_url,
+                    query=item.reference_sql,
+                    engine_name=exec_engine_name,
+                )
                 try:
-                    gen_rows = execute_sql_query(db_url=self.db_url, query=generated_sql, parameters=query_res.parameters)
+                    gen_rows = execute_sql_query(
+                        db_url=exec_db_url,
+                        query=generated_sql,
+                        parameters=query_res.parameters,
+                        engine_name=exec_engine_name,
+                    )
                     execution_match = compare_execution_results(ref_rows, gen_rows, item.order_matters)
                 except Exception as db_err:
                     execution_error = str(db_err)

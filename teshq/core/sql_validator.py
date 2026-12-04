@@ -12,7 +12,7 @@ are not triggered.
 """
 
 import re
-from typing import List, Optional
+from typing import Any, Optional
 
 import sqlparse
 from sqlparse.sql import Statement
@@ -211,6 +211,49 @@ def _has_disallowed_wildcard(stmt: Statement) -> bool:
     return False
 
 
+_ALWAYS_ADMIN_TOKENS = {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
+
+
+def _validate_statement_tokens(stmt: Statement, token_mod: Any) -> None:
+    """Inspect all non-literal AST tokens inside ``stmt`` for blocked DDL/DML verbs."""
+    kw_types = (token_mod.Keyword, token_mod.Keyword.DDL, token_mod.Keyword.DML, token_mod.Keyword.CTE)
+    for tok, depth in _iter_significant_tokens(stmt):
+        is_literal = tok.ttype is not None and (
+            tok.ttype in token_mod.Literal or str(tok.ttype).startswith("Token.Literal")
+        )
+        if is_literal:
+            continue
+        val = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+        if not val:
+            continue
+        if val in ("REPLACE", "INSERT"):
+            if tok.ttype is token_mod.Keyword.DML:
+                raise ValidationError(f"{val} statements are not allowed.", field="sql")
+        elif depth > 0 and val in _CONDITIONAL_DML_VERBS and tok.ttype is token_mod.Keyword.DML:
+            raise ValidationError(f"{val} statements inside CTEs or subqueries are not allowed.", field="sql")
+        elif val in _BLOCKED_KEYWORDS and (tok.ttype in kw_types or val in _ALWAYS_ADMIN_TOKENS):
+            raise ValidationError(f"{val} statements are not allowed.", field="sql")
+
+
+def _validate_single_statement(stmt: Statement, token_mod: Any) -> None:
+    """Validate structural statement type, top-level verb, token AST, WHERE, and wildcard rules."""
+    stmt_type: str = (stmt.get_type() or "").upper()
+    if stmt_type in _BLOCKED_STATEMENT_TYPES:
+        raise ValidationError(f"{stmt_type} statements are not allowed.", field="sql")
+
+    first_kw = _get_first_keyword(stmt)
+    if first_kw in _BLOCKED_KEYWORDS or first_kw in _TOP_LEVEL_BLOCKED_VERBS:
+        raise ValidationError(f"{first_kw} statements are not allowed.", field="sql")
+
+    _validate_statement_tokens(stmt, token_mod)
+
+    if _requires_where(stmt) and not _has_where_clause(stmt):
+        raise ValidationError(f"{first_kw} without WHERE clause is not allowed.", field="sql")
+
+    if _has_disallowed_wildcard(stmt):
+        raise ValidationError("SELECT * is not allowed. Specify explicit column names.", field="sql")
+
+
 def validate_sql(sql: str, dialect: Optional[str] = None) -> None:
     """
     Validate SQL against safety rules using sqlparse AST analysis.
@@ -242,90 +285,20 @@ def validate_sql(sql: str, dialect: Optional[str] = None) -> None:
 
     from sqlparse import tokens as T
 
-    # Parse all statements (handles multi-statement input)
-    parsed: List[Statement] = sqlparse.parse(sql)
-    active_statements: List[Statement] = []
-    for stmt in parsed:
-        sig = [tok for tok, _ in _iter_significant_tokens(stmt) if tok.value != ";"]
-        if sig:
-            active_statements.append(stmt)
-
+    active_statements = [
+        stmt for stmt in sqlparse.parse(sql)
+        if any(tok.value != ";" for tok, _ in _iter_significant_tokens(stmt))
+    ]
     if len(active_statements) > 1:
-        raise ValidationError(
-            "Multiple SQL statements are not allowed.",
-            field="sql",
-        )
+        raise ValidationError("Multiple SQL statements are not allowed.", field="sql")
 
     for stmt in active_statements:
-        stmt_type: str = (stmt.get_type() or "").upper()
+        _validate_single_statement(stmt, T)
 
-        # 1. Block DDL/admin by statement type
-        if stmt_type in _BLOCKED_STATEMENT_TYPES:
-            raise ValidationError(
-                f"{stmt_type} statements are not allowed.",
-                field="sql",
-            )
-
-        # 2. Block by main verb (catches CTE smuggling like WITH ... DROP/INSERT/SET)
-        first_kw = _get_first_keyword(stmt)
-        if first_kw in _BLOCKED_KEYWORDS or first_kw in _TOP_LEVEL_BLOCKED_VERBS:
-            raise ValidationError(
-                f"{first_kw} statements are not allowed.",
-                field="sql",
-            )
-
-        # 3. Inspect all AST keyword/DDL/DML tokens across the entire statement
-        #    (excluding comments and string literals) so CTEs/subqueries cannot embed
-        #    destructive operations while preserving functions like REPLACE(col, 'a', 'b').
-        for tok, depth in _iter_significant_tokens(stmt):
-            if tok.ttype is not None and (tok.ttype in T.Literal or str(tok.ttype).startswith("Token.Literal")):
-                continue
-            val = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
-            if not val:
-                continue
-            if val in ("REPLACE", "INSERT"):
-                if tok.ttype is T.Keyword.DML:
-                    raise ValidationError(f"{val} statements are not allowed.", field="sql")
-            elif depth > 0 and val in _CONDITIONAL_DML_VERBS and tok.ttype is T.Keyword.DML:
-                raise ValidationError(
-                    f"{val} statements inside CTEs or subqueries are not allowed.",
-                    field="sql",
-                )
-            elif val in _BLOCKED_KEYWORDS and (
-                tok.ttype in (T.Keyword, T.Keyword.DDL, T.Keyword.DML, T.Keyword.CTE)
-                or val in {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
-            ):
-                raise ValidationError(
-                    f"{val} statements are not allowed.",
-                    field="sql",
-                )
-
-        # 4. DELETE / UPDATE must have an outer WHERE clause
-        if _requires_where(stmt) and not _has_where_clause(stmt):
-            raise ValidationError(
-                f"{first_kw} without WHERE clause is not allowed.",
-                field="sql",
-            )
-
-        # 5. Wildcard SELECT * check via AST tokens (catches DISTINCT *, u.*, /*c*/ *)
-        if _has_disallowed_wildcard(stmt):
-            raise ValidationError(
-                "SELECT * is not allowed. Specify explicit column names.",
-                field="sql",
-            )
-
-    # Strip single-quoted string literals before regex belt-and-suspenders checks
-    # so literals like WHERE msg = 'SELECT * test' or WHERE url LIKE '%s%' do not false-positive.
     stripped = _strip_string_literals(sql)
-
-    # 6. Fallback SELECT * check on stripped SQL
     if _SELECT_STAR_PATTERN.search(stripped):
-        raise ValidationError(
-            "SELECT * is not allowed. Specify explicit column names.",
-            field="sql",
-        )
+        raise ValidationError("SELECT * is not allowed. Specify explicit column names.", field="sql")
 
-    # 7. Positional parameters check on stripped SQL
     if _POSITIONAL_PARAM_PATTERN.search(stripped):
         raise ValidationError(
             "Positional parameters (?, $1, %s) are not allowed. Use :param_name syntax.",

@@ -5,12 +5,22 @@ Loads GGUF models directly into the Python process address space using llama-cpp
 No HTTP server, no subprocesses — just direct C/C++ library bindings.
 """
 
+import importlib
 import os
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator, List, Optional
 
 from teshq.utils.logging import logger
+
+
+def is_llama_cpp_installed() -> bool:
+    """Return True when the optional ``llama-cpp-python`` runtime can be imported."""
+    try:
+        importlib.import_module("llama_cpp")
+        return True
+    except ImportError:
+        return False
 
 
 @dataclass
@@ -55,7 +65,7 @@ class InferenceRuntime:
         self.unload()
 
         try:
-            from llama_cpp import Llama
+            Llama = importlib.import_module("llama_cpp").Llama
         except ImportError as e:
             raise ImportError(
                 "The 'llama-cpp-python' library is not installed.\n"

@@ -6,7 +6,11 @@ from teshq.utils.logging import logger
 
 
 def execute_sql_query(
-    db_url: Optional[str], query: str, parameters: Optional[Dict[str, Any]] = None, api_key: Optional[str] = None
+    db_url: Optional[str],
+    query: str,
+    parameters: Optional[Dict[str, Any]] = None,
+    api_key: Optional[str] = None,
+    engine_name: str = "default",
 ) -> List[Dict[str, Any]]:
     """
     Executes a SQL query against the configured database using connection pooling and structured logging.
@@ -16,6 +20,7 @@ def execute_sql_query(
         query (str): SQL query with named parameters like `:param`.
         parameters (dict): Dictionary of parameters to safely bind.
         api_key: Optional API key (for backward compatibility).
+        engine_name: Named connection / pool identifier to reuse the right engine pool.
     Returns:
         A list of dictionaries, where each dictionary represents a row from the query result.
     """
@@ -29,8 +34,8 @@ def execute_sql_query(
 
     logger.info("Executing SQL query", query_length=len(query), has_parameters=bool(parameters))
     try:
-        # Use the new connection pooling system
-        result = execute_query_with_pooling(connection_url, query, parameters)
+        # Use the new connection pooling system with named engine isolation
+        result = execute_query_with_pooling(connection_url, query, parameters, engine_name=engine_name)
 
         logger.success(
             "SQL query executed successfully",

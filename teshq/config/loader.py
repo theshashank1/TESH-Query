@@ -119,11 +119,12 @@ def get_config_with_source() -> Tuple[Dict[str, Optional[str]], Dict[str, str]]:
 
 
 def save_config(data: Dict[str, Optional[str]]) -> bool:
-    """Save config entries — secrets to .env, others to config.yaml."""
+    """Save config entries — secrets to .env, others to config.yaml.
+
+    Passing ``None`` for a key deletes it from its backing store.
+    """
     ok = True
     for key, value in data.items():
-        if value is None:
-            continue
         if key in SECRET_KEYS:
             ok = save_secret(key, value) and ok
         else:

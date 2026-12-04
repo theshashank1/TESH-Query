@@ -5,6 +5,7 @@ Loads and compiles the context-free SQL grammar from sql_grammar.gbnf
 for use with llama-cpp-python to enforce syntactically correct SQL output.
 """
 
+import importlib
 from pathlib import Path
 
 from teshq.utils.logging import logger
@@ -25,7 +26,7 @@ def get_sql_grammar():
         return _cached_grammar
 
     try:
-        from llama_cpp import LlamaGrammar
+        LlamaGrammar = importlib.import_module("llama_cpp").LlamaGrammar
     except ImportError:
         # Graceful fallback: do not crash on import if only cloud provider is used.
         logger.debug("llama-cpp-python is not installed. Local SQL GBNF grammar will not be loaded.")

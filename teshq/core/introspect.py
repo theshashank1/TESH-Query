@@ -24,6 +24,286 @@ def _split_qualified(name: str) -> Tuple[Optional[str], str]:
     return None, name
 
 
+_SYSTEM_SCHEMAS = {
+    "information_schema",
+    "pg_catalog",
+    "pg_toast",
+    "sys",
+    "INFORMATION_SCHEMA",
+    "mysql",
+    "performance_schema",
+    "ndbinfo",
+}
+
+
+def _create_introspect_engine(resolved_url: str, schema_name: Optional[str]) -> Tuple[str, Any, Any]:
+    """Validate SQLite file paths, detect SQL dialect, and initialize SQLAlchemy engine."""
+    from sqlalchemy.engine import make_url as _make_url
+    from teshq.core.connectors import SQLiteConnector, UnifiedDatabaseConnector
+    from teshq.core.dialect import SQLDialect, detect_dialect
+
+    dialect = detect_dialect(resolved_url)
+    if dialect == SQLDialect.SQLITE:
+        resolved_url = SQLiteConnector().normalize_url(resolved_url)
+        sqlite_path = _make_url(resolved_url).database or ""
+        is_memory = sqlite_path in ("", ":memory:") or "mode=memory" in resolved_url.lower()
+        if not is_memory and not os.path.exists(sqlite_path):
+            raise FileNotFoundError(f"SQLite database file not found: {sqlite_path}")
+
+    try:
+        engine = UnifiedDatabaseConnector.create_engine(resolved_url, {"echo": False})
+    except (ValueError, ImportError):
+        engine = create_engine(resolved_url, echo=False)
+    return resolved_url, dialect, engine
+
+
+def _reflect_metadata_with_engine(engine: Any, schema_name: Optional[str]) -> MetaData:
+    """Connect and reflect metadata safely, falling back gracefully on dialect quirks."""
+    metadata = MetaData()
+    try:
+        with engine.connect() as connection:
+            try:
+                if schema_name:
+                    metadata.reflect(bind=connection, schema=schema_name)
+                else:
+                    metadata.reflect(bind=connection)
+            except Exception as reflect_err:
+                logger.warning(
+                    f"Bulk metadata reflection incomplete or unsupported by dialect: {reflect_err}. "
+                    "Proceeding with inspector-based table and view reflection."
+                )
+    except Exception as exc:
+        _safe_dispose(engine)
+        raise ConnectionError(f"Failed to connect to database or reflect metadata: {exc}") from exc
+    return metadata
+
+
+def _connect_and_reflect_metadata(
+    db_url: Optional[str],
+    schema_name: Optional[str],
+) -> Tuple[str, Any, MetaData, Any, Any]:
+    """Validate SQLite paths, build engine, reflect metadata, and return inspector."""
+    resolved_url = db_url if db_url is not None else get_db_url()
+    if not resolved_url:
+        raise ValueError("Database URL not provided and get_db_url() did not return one.")
+
+    resolved_url, dialect, engine = _create_introspect_engine(resolved_url, schema_name)
+    metadata = _reflect_metadata_with_engine(engine, schema_name)
+    try:
+        inspector = inspect(engine)
+    except Exception:
+        _safe_dispose(engine)
+        raise
+
+    return resolved_url, dialect, metadata, engine, inspector
+
+
+def _safe_dispose(engine: Any) -> None:
+    """Dispose SQLAlchemy engine safely without masking upstream errors."""
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+
+
+def _resolve_target_schemas(
+    inspector: Any,
+    dialect: Any,
+    schema_name: Optional[str],
+) -> Tuple[List[Optional[str]], Optional[str]]:
+    """Determine list of schemas to introspect and the default schema name."""
+    from teshq.core.dialect import SQLDialect
+
+    try:
+        default_schema = inspector.default_schema_name
+    except Exception:
+        default_schema = None
+
+    if schema_name is not None:
+        return [schema_name], default_schema
+    if dialect == SQLDialect.MYSQL and default_schema:
+        return [default_schema], default_schema
+    try:
+        user_schemas = [s for s in inspector.get_schema_names() if s not in _SYSTEM_SCHEMAS]
+        if len(user_schemas) > 1:
+            return user_schemas, default_schema  # type: ignore[return-value]
+    except Exception:
+        pass
+    return [None], default_schema
+
+
+def _collect_schema_tables(
+    inspector: Any,
+    schemas_to_introspect: List[Optional[str]],
+    default_schema: Optional[str],
+) -> List[str]:
+    """Enumerate tables and views across target schemas with non-default schema qualification."""
+    all_tables: List[str] = []
+    for s in schemas_to_introspect:
+        try:
+            raw_tables = sorted(inspector.get_table_names(schema=s))
+        except Exception as exc:
+            logger.warning(f"Could not retrieve table names for schema '{s}': {exc}")
+            raw_tables = []
+        try:
+            raw_views = sorted(inspector.get_view_names(schema=s))
+        except Exception:
+            raw_views = []
+
+        is_default = (
+            s is None
+            or s == default_schema
+            or (default_schema and (s.endswith(f".{default_schema}") or s == f"memory.{default_schema}"))
+        )
+        for name in raw_tables + [v for v in raw_views if v not in raw_tables]:
+            qualified = name if (is_default or not s) else f"{s}.{name}"
+            if qualified not in all_tables:
+                all_tables.append(qualified)
+    return all_tables
+
+
+def _inspect_table_columns(inspector: Any, table_name: str, tbl_schema: Optional[str], tbl_raw: str) -> List[Dict[str, Any]]:
+    """Inspect column definitions for a table with unqualified fallback."""
+    try:
+        columns = inspector.get_columns(tbl_raw, schema=tbl_schema)
+        if not columns and tbl_schema:
+            columns = inspector.get_columns(tbl_raw)
+        return columns
+    except Exception as exc:
+        logger.warning(f"Could not get columns for table {table_name}: {exc}")
+        try:
+            return inspector.get_columns(tbl_raw)
+        except Exception:
+            return []
+
+
+def _inspect_table_pk_columns(inspector: Any, table_name: str, tbl_schema: Optional[str], tbl_raw: str) -> List[str]:
+    """Return constrained primary-key column names for a table safely."""
+    try:
+        pk_constraint = inspector.get_pk_constraint(tbl_raw, schema=tbl_schema)
+        return pk_constraint.get("constrained_columns", [])
+    except Exception as exc:
+        logger.warning(f"Could not get PK constraint for table {table_name}: {exc}")
+        return []
+
+
+def _record_table_foreign_keys(
+    inspector: Any,
+    table_name: str,
+    tbl_schema: Optional[str],
+    tbl_raw: str,
+    default_schema: Optional[str],
+    table_info: Dict[str, Any],
+    schema_info: Dict[str, Any],
+) -> None:
+    """Populate foreign key metadata and explicit relationship entries for a table."""
+    try:
+        fks = inspector.get_foreign_keys(tbl_raw, schema=tbl_schema)
+    except Exception as exc:
+        logger.warning(f"Could not get foreign keys for table {table_name}: {exc}")
+        return
+
+    for fk in fks:
+        referred_schema = fk.get("referred_schema")
+        referred_table = fk["referred_table"]
+        if referred_schema and referred_schema != default_schema:
+            referred_table = f"{referred_schema}.{referred_table}"
+        table_info["foreign_keys"].append(
+            {
+                "constrained_columns": fk["constrained_columns"],
+                "referred_table": referred_table,
+                "referred_columns": fk["referred_columns"],
+                "name": fk.get("name"),
+            }
+        )
+        for i, constrained_col in enumerate(fk["constrained_columns"]):
+            referred_col = (
+                fk["referred_columns"][i] if i < len(fk["referred_columns"]) else fk["referred_columns"][0]
+            )  # type: ignore
+            schema_info["relationships"]["explicit"].append(
+                {
+                    "from_table": table_name,
+                    "from_column": constrained_col,
+                    "to_table": referred_table,
+                    "to_column": referred_col,
+                    "relationship_type": "many-to-one",
+                }
+            )
+
+
+def _reflect_single_table(
+    inspector: Any,
+    table_name: str,
+    default_schema: Optional[str],
+    include_indexes: bool,
+    schema_info: Dict[str, Any],
+    primary_keys_registry: Dict[str, List[str]],
+) -> None:
+    """Collect columns, keys, foreign keys, and indexes for a single table."""
+    tbl_schema, tbl_raw = _split_qualified(table_name)
+    pk_columns = _inspect_table_pk_columns(inspector, table_name, tbl_schema, tbl_raw)
+    primary_keys_registry[table_name] = pk_columns
+
+    columns = _inspect_table_columns(inspector, table_name, tbl_schema, tbl_raw)
+    table_info: Dict[str, Any] = {
+        "columns": [
+            {
+                "name": col["name"],
+                "type": str(col["type"]),
+                "nullable": col["nullable"],
+                "default": (str(col.get("default")) if col.get("default") is not None else None),
+                "is_primary_key": col["name"] in pk_columns,
+                "comment": col.get("comment", ""),
+            }
+            for col in columns
+        ],
+        "primary_keys": pk_columns,
+        "foreign_keys": [],
+        "indexes": [],
+        "sample_data": [],
+        "row_count": 0,
+        "description": "",
+    }
+    _record_table_foreign_keys(inspector, table_name, tbl_schema, tbl_raw, default_schema, table_info, schema_info)
+
+    if include_indexes:
+        try:
+            table_info["indexes"] = [
+                {"name": idx["name"], "columns": idx["column_names"], "unique": idx["unique"]}
+                for idx in inspector.get_indexes(tbl_raw, schema=tbl_schema)
+            ]
+        except Exception as exc:
+            logger.warning(f"Could not get indexes for table {table_name}: {exc}")
+
+    schema_info["tables"][table_name] = table_info
+
+
+def _save_introspected_schema_caches(schema_info: Dict[str, Any], db_url: str, schema_mode: str) -> None:
+    """Persist introspected schema outputs to shared default and per-database cache dirs."""
+    from teshq.config.paths import get_db_schema_path
+    from teshq.core.connectors import SQLiteConnector
+    from teshq.core.dialect import SQLDialect, detect_dialect
+
+    ensure_teshq_dir()
+    configured_url = get_db_url()
+    norm_configured = (
+        SQLiteConnector().normalize_url(configured_url)
+        if configured_url and detect_dialect(configured_url) == SQLDialect.SQLITE
+        else configured_url
+    )
+    if not norm_configured or db_url == norm_configured:
+        save_schema_to_files(schema_info, str(SCHEMA_DIR), "schema.json", "schema.txt", mode=schema_mode)
+    if db_url:
+        db_schema_path = get_db_schema_path(db_url)
+        save_schema_to_files(
+            schema_info,
+            str(db_schema_path.parent),
+            "schema.json",
+            "schema.txt",
+            mode=schema_mode,
+        )
+
+
 def introspect_db(
     db_url: Optional[str] = None,
     detect_relationships: bool = True,
@@ -55,66 +335,7 @@ def introspect_db(
         ConnectionError: If connecting to the database or reflecting metadata fails.
         RuntimeError: If retrieving the list of table names fails.
     """
-    if db_url is None:
-        db_url = get_db_url()
-
-    if not db_url:
-        raise ValueError("Database URL not provided and get_db_url() did not return one.")
-
-    # Detect dialect for downstream consumers
-    from sqlalchemy.engine import make_url as _make_url
-    from teshq.core.connectors import SQLiteConnector, UnifiedDatabaseConnector
-    from teshq.core.dialect import SQLDialect, detect_dialect
-
-    dialect = detect_dialect(db_url)
-    if dialect == SQLDialect.SQLITE:
-        db_url = SQLiteConnector().normalize_url(db_url)
-        sqlite_path = _make_url(db_url).database or ""
-        is_memory = sqlite_path in ("", ":memory:") or "mode=memory" in db_url.lower()
-        if not is_memory and not os.path.exists(sqlite_path):
-            raise FileNotFoundError(f"SQLite database file not found: {sqlite_path}")
-
-    # Connect using the unified connector system for optimized pool/timeout handling.
-    # Falls back to raw create_engine for databases not in the connector registry.
-    try:
-        engine = UnifiedDatabaseConnector.create_engine(db_url, {"echo": False})
-    except (ValueError, ImportError):
-        # Fallback for databases not in the connector registry
-        engine = create_engine(db_url, echo=False)
-    metadata = MetaData()
-
-    try:
-        # Reflect can fail if DB is not accessible or permissions are wrong
-        with engine.connect() as connection:  # Ensure connection is possible before reflecting
-            try:
-                if schema_name:
-                    metadata.reflect(bind=connection, schema=schema_name)
-                else:
-                    metadata.reflect(bind=connection)
-            except Exception as reflect_err:
-                logger.warning(
-                    f"Bulk metadata reflection incomplete or unsupported by dialect: {reflect_err}. "
-                    "Proceeding with inspector-based table and view reflection."
-                )
-    except Exception as e:
-        # It's often better to let specific SQLAlchemy errors propagate
-        # or wrap them in a custom exception.
-        try:
-            engine.dispose()
-        except Exception:
-            pass
-        raise ConnectionError(f"Failed to connect to database or reflect metadata: {e}") from e
-
-    try:
-        inspector = inspect(engine)
-    except Exception:
-        try:
-            engine.dispose()
-        except Exception:
-            pass
-        raise
-
-    # Store schema info in structured format
+    resolved_url, dialect, metadata, engine, inspector = _connect_and_reflect_metadata(db_url, schema_name)
     schema_info: Dict[str, Any] = {
         "tables": {},
         "relationships": {"explicit": [], "implicit": []},
@@ -122,241 +343,79 @@ def introspect_db(
         "dialect": str(dialect),
     }
 
-    # Determine which schemas to introspect.
-    # Instead of a hardcoded whitelist, dynamically detect multi-schema databases
-    # by asking the inspector — this works for PostgreSQL, MSSQL, Oracle, BigQuery,
-    # Snowflake, Redshift, CockroachDB, and any future multi-schema database.
-    _SKIP_SCHEMAS = {
-        "information_schema",
-        "pg_catalog",
-        "pg_toast",
-        "sys",
-        "INFORMATION_SCHEMA",
-        "mysql",
-        "performance_schema",
-        "ndbinfo",
-    }
+    schemas_to_introspect, default_schema = _resolve_target_schemas(inspector, dialect, schema_name)
     try:
-        default_schema = inspector.default_schema_name
-    except Exception:
-        default_schema = None
+        all_tables = _collect_schema_tables(inspector, schemas_to_introspect, default_schema)
+    except Exception as exc:
+        _safe_dispose(engine)
+        raise RuntimeError(f"Failed to retrieve table names: {exc}") from exc
 
-    schemas_to_introspect: List[Optional[str]] = [schema_name]
-
-    if schema_name is None:
-        if dialect == SQLDialect.MYSQL and default_schema:
-            # In MySQL/MariaDB, schemas map 1:1 to databases; stay scoped to the target DB
-            schemas_to_introspect = [default_schema]
-        else:
-            try:
-                available_schemas = inspector.get_schema_names()
-                # Filter out system schemas
-                user_schemas = [s for s in available_schemas if s not in _SKIP_SCHEMAS]
-                if len(user_schemas) > 1:
-                    # Multiple user schemas detected — introspect all of them
-                    schemas_to_introspect = user_schemas  # type: ignore[assignment]
-            except Exception:
-                # Fallback: just use default schema (None)
-                pass
-
-    # Get all tables and views across schemas
-    all_tables: List[str] = []
-    try:
-        for s in schemas_to_introspect:
-            try:
-                raw_tables = sorted(inspector.get_table_names(schema=s))
-            except Exception as e:
-                logger.warning(f"Could not retrieve table names for schema '{s}': {e}")
-                raw_tables = []
-
-            try:
-                raw_views = sorted(inspector.get_view_names(schema=s))
-            except Exception:
-                raw_views = []
-
-            combined_names = raw_tables + [v for v in raw_views if v not in raw_tables]
-            for t in combined_names:
-                # Use schema-qualified name for non-default schemas
-                is_default_schema = (
-                    s is None
-                    or s == default_schema
-                    or (default_schema and (s.endswith(f".{default_schema}") or s == f"memory.{default_schema}"))
-                )
-                if not is_default_schema and s:
-                    qualified = f"{s}.{t}"
-                else:
-                    qualified = t
-                if qualified not in all_tables:
-                    all_tables.append(qualified)
-    except Exception as e:
-        try:
-            engine.dispose()
-        except Exception:
-            pass
-        raise RuntimeError(f"Failed to retrieve table names: {e}") from e
-
-    # Track column names across tables for implicit relationship detection
     primary_keys_registry: Dict[str, List[str]] = {}
-
-    # First pass: collect basic table and column information
     for table_name in all_tables:
-        tbl_schema, tbl_raw = _split_qualified(table_name)
+        _reflect_single_table(
+            inspector, table_name, default_schema, include_indexes, schema_info, primary_keys_registry
+        )
 
-        table_info: Dict[str, Any] = {
-            "columns": [],
-            "primary_keys": [],
-            "foreign_keys": [],
-            "indexes": [],
-            "sample_data": [],
-            "row_count": 0,  # Initialize as 0 instead of "Unknown"
-            "description": "",  # Will be generated later
-        }
-
-        # Get columns
-        try:
-            columns = inspector.get_columns(tbl_raw, schema=tbl_schema)
-            if not columns and tbl_schema:
-                columns = inspector.get_columns(tbl_raw)
-        except Exception as e:
-            logger.warning(f"Could not get columns for table {table_name}: {e}")
-            try:
-                columns = inspector.get_columns(tbl_raw)
-            except Exception:
-                columns = []
-
-        # Get primary keys
-        try:
-            pk_constraint = inspector.get_pk_constraint(tbl_raw, schema=tbl_schema)
-            pk_columns = pk_constraint.get("constrained_columns", [])
-            table_info["primary_keys"] = pk_columns
-            primary_keys_registry[table_name] = pk_columns
-        except Exception as e:
-            logger.warning(f"Could not get PK constraint for table {table_name}: {e}")
-            pk_columns = []  # Ensure pk_columns is defined
-            table_info["primary_keys"] = []
-            primary_keys_registry[table_name] = []
-
-        # Store column info
-        for col in columns:
-            col_info = {
-                "name": col["name"],
-                "type": str(col["type"]),
-                "nullable": col["nullable"],
-                # Ensure default is stringified if not None, else None
-                "default": (str(col.get("default")) if col.get("default") is not None else None),
-                "is_primary_key": col["name"] in pk_columns,
-                "comment": col.get("comment", ""),
-            }
-            table_info["columns"].append(col_info)
-
-        # Get foreign keys
-        try:
-            fks = inspector.get_foreign_keys(tbl_raw, schema=tbl_schema)
-        except Exception as e:
-            logger.warning(f"Could not get foreign keys for table {table_name}: {e}")
-            fks = []
-
-        for fk in fks:
-            # Qualify referred_table if it lives in a non-default schema
-            referred_schema = fk.get("referred_schema")
-            referred_table = fk["referred_table"]
-            if referred_schema and referred_schema != default_schema:
-                referred_table = f"{referred_schema}.{referred_table}"
-            fk_info = {
-                "constrained_columns": fk["constrained_columns"],
-                "referred_table": referred_table,
-                "referred_columns": fk["referred_columns"],
-                "name": fk.get("name"),
-            }
-            table_info["foreign_keys"].append(fk_info)
-
-            # Add to explicit relationships
-            # Assuming len(constrained_columns) == len(referred_columns) for a given FK
-            for i, constrained_col in enumerate(fk["constrained_columns"]):
-                # Defensive: Ensure referred_columns has corresponding entry.
-                # SQLAlchemy usually guarantees this for valid FKs.
-                referred_col = (
-                    fk["referred_columns"][i] if i < len(fk["referred_columns"]) else fk["referred_columns"][0]
-                )  # type: ignore
-                schema_info["relationships"]["explicit"].append(
-                    {
-                        "from_table": table_name,
-                        "from_column": constrained_col,
-                        "to_table": referred_table,
-                        "to_column": referred_col,
-                        "relationship_type": "many-to-one",  # Default assumption
-                    }
-                )
-
-        # Get indexes if requested
-        if include_indexes:
-            try:
-                indexes = inspector.get_indexes(tbl_raw, schema=tbl_schema)
-
-                for idx in indexes:
-                    idx_info = {
-                        "name": idx["name"],
-                        "columns": idx["column_names"],
-                        "unique": idx["unique"],
-                    }
-                    table_info["indexes"].append(idx_info)
-            except Exception as e:
-                logger.warning(f"Could not get indexes for table {table_name}: {e}")
-                # table_info["indexes"] will remain empty or partially filled
-
-        schema_info["tables"][table_name] = table_info
-
-    # Second pass: detect implicit relationships if requested
     if detect_relationships:
         detect_implicit_relationships(schema_info, all_tables, primary_keys_registry)
 
     try:
-        # Third pass: collect statistics and sample data
         with engine.connect() as connection:
             collect_stats_and_samples(
-                connection,
-                metadata,
-                all_tables,
-                schema_info,
-                include_sample_data,
-                sample_size,
+                connection, metadata, all_tables, schema_info, include_sample_data, sample_size
             )
-
-        # Generate table descriptions
         generate_table_descriptions(schema_info, include_indexes)
-
-        # Generate overall data model summary
         schema_info["data_model_summary"] = generate_data_model_summary(all_tables, schema_info)
-
-        ensure_teshq_dir()
-        configured_url = get_db_url()
-        norm_configured = (
-            SQLiteConnector().normalize_url(configured_url)
-            if configured_url and detect_dialect(configured_url) == SQLDialect.SQLITE
-            else configured_url
-        )
-        # Update shared SCHEMA_DIR only when introspecting the configured default DB
-        # (or when no configured default DB exists), preserving multi-DB isolation.
-        if not norm_configured or db_url == norm_configured:
-            save_schema_to_files(schema_info, str(SCHEMA_DIR), "schema.json", "schema.txt", mode=schema_mode)
-        # Always save to the per-database sub-directory for multi-DB support
-        if db_url:
-            from teshq.config.paths import get_db_schema_path
-            db_schema_path = get_db_schema_path(db_url)
-            save_schema_to_files(
-                schema_info,
-                str(db_schema_path.parent),
-                "schema.json",
-                "schema.txt",
-                mode=schema_mode,
-            )
+        _save_introspected_schema_caches(schema_info, resolved_url, schema_mode)
     finally:
-        try:
-            engine.dispose()
-        except Exception:
-            pass
+        _safe_dispose(engine)
 
     return schema_info
+
+
+def _extract_fk_name_root(col_name: str) -> str:
+    """Extract target table root from a typical foreign-key column naming convention."""
+    lower = col_name.lower()
+    if lower.endswith("_id"):
+        return col_name[:-3]
+    if lower.endswith("id") and len(col_name) > 2 and col_name[-2].islower():
+        return col_name[:-2]
+    return ""
+
+
+def _match_implicit_target_table(
+    table_name: str,
+    col_name: str,
+    potential_root: str,
+    all_tables: List[str],
+    primary_keys_registry: Dict[str, List[str]],
+    explicit_rels: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Find a matching referenced table for an implicit FK column name."""
+    root_lower = potential_root.lower()
+    plural_lower = f"{root_lower}s"
+    for other_table in all_tables:
+        pks = primary_keys_registry.get(other_table)
+        if not pks or (other_table == table_name and col_name in pks):
+            continue
+        _, base_other = _split_qualified(other_table)
+        singular_other = base_other[:-1] if base_other.lower().endswith("s") else base_other
+        if root_lower not in {base_other.lower(), singular_other.lower()} and plural_lower != base_other.lower():
+            continue
+        if any(
+            rel["from_table"] == table_name and rel["from_column"] == col_name and rel["to_table"] == other_table
+            for rel in explicit_rels
+        ):
+            return None
+        return {
+            "from_table": table_name,
+            "from_column": col_name,
+            "to_table": other_table,
+            "to_column": pks[0],
+            "relationship_type": "potential-many-to-one",
+            "confidence": "medium",
+        }
+    return None
 
 
 def detect_implicit_relationships(
@@ -372,63 +431,17 @@ def detect_implicit_relationships(
         all_tables: List of all table names
         primary_keys_registry: Dictionary mapping table names to their primary keys
     """
+    explicit_rels = schema_info["relationships"]["explicit"]
     for table_name in all_tables:
-        table_cols = [col["name"] for col in schema_info["tables"][table_name]["columns"]]
-
-        for col_name in table_cols:
-            # Common patterns: ends with _id or Id
-            potential_table_root = ""
-            if col_name.lower().endswith("_id"):
-                potential_table_root = col_name[:-3]
-            elif (
-                col_name.lower().endswith("id") and len(col_name) > 2 and col_name[-2].islower()
-            ):  # Avoids treating 'ID' as 'I'
-                potential_table_root = col_name[:-2]
-            else:
-                continue  # Not a typical FK naming convention
-
-            for other_table in all_tables:
-                if not primary_keys_registry.get(other_table):  # Skip if target table has no PK
-                    continue
-                if other_table == table_name and col_name in primary_keys_registry[other_table]:
-                    continue
-
-                # Strip schema/catalog prefix so schema.users matches user_id
-                _, base_other_table = _split_qualified(other_table)
-                singular_other_table = (
-                    base_other_table[:-1] if base_other_table.lower().endswith("s") else base_other_table
-                )
-                plural_potential_root = potential_table_root + "s"
-
-                match = False
-                if potential_table_root.lower() == base_other_table.lower():
-                    match = True
-                elif potential_table_root.lower() == singular_other_table.lower():
-                    match = True
-                elif plural_potential_root.lower() == base_other_table.lower():
-                    match = True
-
-                if match:
-                    # Avoid duplicating an existing explicit relationship
-                    is_explicit = any(
-                        rel["from_table"] == table_name and rel["from_column"] == col_name and rel["to_table"] == other_table
-                        for rel in schema_info["relationships"]["explicit"]
-                    )
-                    if is_explicit:
-                        break  # Already an explicit FK, don't add as implicit
-
-                    if primary_keys_registry[other_table]:  # Ensure PK list is not empty
-                        schema_info["relationships"]["implicit"].append(
-                            {
-                                "from_table": table_name,
-                                "from_column": col_name,
-                                "to_table": other_table,
-                                "to_column": primary_keys_registry[other_table][0],  # Assume first PK column
-                                "relationship_type": "potential-many-to-one",  # Or potential one-to-one
-                                "confidence": "medium",
-                            }
-                        )
-                        break  # Found a potential match for this col_name, move to next col_name
+        for col in schema_info["tables"][table_name]["columns"]:
+            potential_root = _extract_fk_name_root(col["name"])
+            if not potential_root:
+                continue
+            rel = _match_implicit_target_table(
+                table_name, col["name"], potential_root, all_tables, primary_keys_registry, explicit_rels
+            )
+            if rel:
+                schema_info["relationships"]["implicit"].append(rel)
 
 
 def _safe_rollback(connection: Any) -> None:
@@ -437,6 +450,71 @@ def _safe_rollback(connection: Any) -> None:
         connection.rollback()
     except Exception:
         pass
+
+
+def _resolve_autoload_table(connection: Connection, metadata: MetaData, table_name: str) -> Optional[Table]:
+    """Return cached or autoloaded SQLAlchemy Table object, or None on reflection failure."""
+    if table_name in metadata.tables:
+        return cast(Table, metadata.tables[table_name])
+    try:
+        tbl_schema, tbl_raw = _split_qualified(table_name)
+        return Table(tbl_raw, metadata, autoload_with=connection, schema=tbl_schema)
+    except Exception:
+        _safe_rollback(connection)
+        return None
+
+
+def _count_table_rows(connection: Connection, table_name: str, table_obj: Optional[Table]) -> Any:
+    """Count rows for a table or view with graceful rollback on database error."""
+    if table_obj is None:
+        try:
+            preparer = connection.dialect.identifier_preparer
+            quoted_table = ".".join(preparer.quote(part) for part in table_name.split("."))
+            cnt = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table}")).scalar()
+            return cnt if cnt is not None else 0
+        except Exception:
+            _safe_rollback(connection)
+            return "Unknown"
+    try:
+        stmt = select(func.count().label("total_rows")).select_from(table_obj)
+        row_count_val = connection.execute(stmt).scalar_one_or_none()
+        return row_count_val if row_count_val is not None else 0
+    except Exception as exc:
+        _safe_rollback(connection)
+        logger.warning(f"Error getting row count for {table_name}: {exc}")
+        return "Unknown"
+
+
+def _sanitize_sample_value(col_name: str, value: Any) -> Any:
+    """Mask sensitive values and coerce non-JSON scalars for safe schema output."""
+    if value is None:
+        return None
+    if _SENSITIVE_COLUMN_PATTERN.search(col_name):
+        return "********"
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, OverflowError):
+        return str(value)
+
+
+def _fetch_table_sample_rows(
+    connection: Connection,
+    table_name: str,
+    table_obj: Table,
+    sample_size: int,
+) -> List[Dict[str, Any]]:
+    """Fetch and sanitize up to ``sample_size`` sample rows for ``table_obj``."""
+    try:
+        result = connection.execute(select(table_obj).limit(sample_size))
+        return [
+            {str(col_key): _sanitize_sample_value(str(col_key), val) for col_key, val in row._asdict().items()}
+            for row in result
+        ]
+    except Exception as exc:
+        _safe_rollback(connection)
+        logger.warning(f"Error getting sample data for {table_name}: {exc}")
+        return []
 
 
 def collect_stats_and_samples(
@@ -459,76 +537,20 @@ def collect_stats_and_samples(
         sample_size: Number of rows to sample
     """
     for table_name in all_tables:
-        table_obj = None
-        if table_name in metadata.tables:
-            table_obj = cast(Table, metadata.tables[table_name])
-        else:
-            try:
-                tbl_schema, tbl_raw = _split_qualified(table_name)
-                table_obj = Table(tbl_raw, metadata, autoload_with=connection, schema=tbl_schema)
-            except Exception:
-                _safe_rollback(connection)
-                table_obj = None
-
         current_table_info = schema_info["tables"].get(table_name, {})
         if not current_table_info:
             continue
-
-        if table_obj is None:
-            # Fallback for views or dialects where Table autoload fails: query row count directly
-            try:
-                preparer = connection.dialect.identifier_preparer
-                quoted_table = ".".join(preparer.quote(part) for part in table_name.split("."))
-                res = connection.execute(text(f"SELECT COUNT(*) FROM {quoted_table}"))
-                cnt = res.scalar()
-                current_table_info["row_count"] = cnt if cnt is not None else 0
-            except Exception:
-                _safe_rollback(connection)
-                current_table_info["row_count"] = "Unknown"
-            continue
-
-        # Get row count
-        try:
-            row_count_query = select(func.count().label("total_rows")).select_from(table_obj)
-            result = connection.execute(row_count_query)
-            row_count_val = result.scalar_one_or_none()
-            current_table_info["row_count"] = row_count_val if row_count_val is not None else 0
-        except Exception as e:
-            _safe_rollback(connection)
-            logger.warning(f"Error getting row count for {table_name}: {e}")
-            current_table_info["row_count"] = "Unknown"  # Keep as string if error
-
-        # Get sample data if requested
-        # Check if row_count is an int and greater than 0
-        if include_sample_data and isinstance(current_table_info["row_count"], int) and current_table_info["row_count"] > 0:
-            try:  # Get sample data if requested
-                # Check if row_count is an int and greater than 0
-                sample_query = select(table_obj).limit(sample_size)
-                result = connection.execute(sample_query)
-
-                sample_rows = []
-                for row in result:
-                    sample_row = {}
-                    # row._asdict() provides a dict view of the row
-                    for col_key, value in row._asdict().items():
-                        col_name_str = str(col_key)  # Ensure key is string
-                        if value is not None:
-                            if _SENSITIVE_COLUMN_PATTERN.search(col_name_str):
-                                sample_row[col_name_str] = "********"
-                            else:
-                                try:
-                                    json.dumps(value)  # Test JSON serializability
-                                    sample_row[col_name_str] = value
-                                except (TypeError, OverflowError):
-                                    sample_row[col_name_str] = str(value)  # Fallback to string
-                        else:
-                            sample_row[col_name_str] = None
-                    sample_rows.append(sample_row)
-                current_table_info["sample_data"] = sample_rows
-            except Exception as e:
-                _safe_rollback(connection)
-                logger.warning(f"Error getting sample data for {table_name}: {e}")
-                current_table_info["sample_data"] = []  # Default to empty list on error
+        table_obj = _resolve_autoload_table(connection, metadata, table_name)
+        current_table_info["row_count"] = _count_table_rows(connection, table_name, table_obj)
+        if (
+            table_obj is not None
+            and include_sample_data
+            and isinstance(current_table_info["row_count"], int)
+            and current_table_info["row_count"] > 0
+        ):
+            current_table_info["sample_data"] = _fetch_table_sample_rows(
+                connection, table_name, table_obj, sample_size
+            )
 
 
 def generate_table_descriptions(schema_info: Dict[str, Any], include_indexes: bool) -> None:
@@ -621,6 +643,30 @@ def generate_data_model_summary(all_tables: List[str], schema_info: Dict[str, An
     )
 
 
+def _build_minimal_fk_lookup(schema_info: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    """Build ``table -> {col: referred_table.referred_col}`` map for inline minimal annotations."""
+    fk_cols: Dict[str, Dict[str, str]] = {}
+    for table_name, tdata in schema_info.get("tables", {}).items():
+        fk_cols[table_name] = {}
+        for fk in tdata.get("foreign_keys", []):
+            for col_name, ref_col in zip(fk["constrained_columns"], fk["referred_columns"]):
+                fk_cols[table_name][col_name] = f"{fk['referred_table']}.{ref_col}"
+    return fk_cols
+
+
+def _format_minimal_column(col: Dict[str, Any], fk_ref: Optional[str]) -> str:
+    """Format one compact minimal-schema column descriptor."""
+    flags: List[str] = []
+    if col.get("is_primary_key"):
+        flags.append("PK")
+    if not col.get("nullable", True):
+        flags.append("NOT NULL")
+    if fk_ref:
+        flags.append(f"FK->{fk_ref}")
+    flag_str = " " + " ".join(flags) if flags else ""
+    return f"{col['name']} {col['type']}{flag_str}"
+
+
 def format_schema_minimal(schema_info: Dict[str, Any]) -> str:
     """
     Format schema as compact DDL-style text — optimised for minimal LLM token usage.
@@ -641,38 +687,14 @@ def format_schema_minimal(schema_info: Dict[str, Any]) -> str:
         orders(id INT PK, customer_id INT NOT NULL, amount REAL, status TEXT NOT NULL)
         -- FK: orders.customer_id -> customers.id
     """
-    lines: List[str] = []
+    tables = schema_info.get("tables", {})
+    lines: List[str] = [f"-- {len(tables)} table(s)"]
+    fk_cols = _build_minimal_fk_lookup(schema_info)
 
-    # DB-level header (single compact line)
-    n_tables = len(schema_info.get("tables", {}))
-    lines.append(f"-- {n_tables} table(s)")
-
-    # Map table -> set of FK columns for inline annotation
-    fk_cols: Dict[str, Dict[str, str]] = {}  # table -> {col: referred_table.col}
-    for table_name, tdata in schema_info.get("tables", {}).items():
-        fk_cols[table_name] = {}
-        for fk in tdata.get("foreign_keys", []):
-            for c, rc in zip(fk["constrained_columns"], fk["referred_columns"]):
-                fk_cols[table_name][c] = f"{fk['referred_table']}.{rc}"
-
-    # One line per table
-    for table_name, tdata in sorted(schema_info["tables"].items()):
-        col_parts: List[str] = []
-        for col in tdata["columns"]:
-            ctype = col["type"]
-            flags: List[str] = []
-            if col.get("is_primary_key"):
-                flags.append("PK")
-            if not col.get("nullable", True):
-                flags.append("NOT NULL")
-            fk_ref = fk_cols[table_name].get(col["name"])
-            if fk_ref:
-                flags.append(f"FK->{fk_ref}")
-            flag_str = " " + " ".join(flags) if flags else ""
-            col_parts.append(f"{col['name']} {ctype}{flag_str}")
+    for table_name, tdata in sorted(tables.items()):
+        col_parts = [_format_minimal_column(col, fk_cols[table_name].get(col["name"])) for col in tdata["columns"]]
         lines.append(f"{table_name}({', '.join(col_parts)})")
 
-    # Explicit JOIN section (compact, no implicit/inferred noise)
     explicit_rels = schema_info.get("relationships", {}).get("explicit", [])
     if explicit_rels:
         lines.append("-- JOINS:")
@@ -686,6 +708,73 @@ def format_schema_minimal(schema_info: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_detail_column_line(col_info: Dict[str, Any]) -> str:
+    """Format one verbose text line describing a single column."""
+    line = f"- {col_info['name']} ({col_info['type']})"
+    if not col_info.get("nullable", True):
+        line += ", NOT NULL"
+    if col_info.get("is_primary_key"):
+        line += ", Primary Key"
+    if col_info.get("default") is not None:
+        line += f", Default: {col_info['default']}"
+    if col_info.get("comment"):
+        line += f" /* {col_info['comment']} */"
+    return line
+
+
+def _format_table_detail_lines(table_name: str, table_data: Dict[str, Any]) -> List[str]:
+    """Render full human-readable section lines for a single introspected table."""
+    lines = [
+        f"Table: {table_name}",
+        "-" * (len(table_name) + 7),
+        f"Row count: {table_data.get('row_count', 'Unknown')}",
+        "",
+        "Columns:",
+    ]
+    cols = table_data.get("columns")
+    if cols:
+        lines.extend(_format_detail_column_line(col_info) for col_info in cols)
+    else:
+        lines.append("- (No column information available)")
+
+    if table_data.get("foreign_keys"):
+        lines.append("\nForeign Keys:")
+        for fk in table_data["foreign_keys"]:
+            lines.append(
+                f"- {', '.join(fk['constrained_columns'])} → "
+                f"{fk['referred_table']}({', '.join(fk['referred_columns'])})"
+            )
+
+    if table_data.get("indexes"):
+        lines.append("\nIndexes:")
+        for idx in table_data["indexes"]:
+            unique_str = "UNIQUE " if idx.get("unique") else ""
+            lines.append(f"- {idx['name']}: {unique_str}({', '.join(idx['columns'])})")
+
+    lines.append("\n" + "-" * 50 + "\n")
+    return lines
+
+
+def _format_relationships_output_lines(schema_info: Dict[str, Any]) -> List[str]:
+    """Render explicit and inferred relationship sections for full text output."""
+    lines: List[str] = []
+    explicit_rels = schema_info.get("relationships", {}).get("explicit", [])
+    if explicit_rels:
+        lines.append("EXPLICIT RELATIONSHIPS:")
+        lines.extend(f"- {r['from_table']}.{r['from_column']} → {r['to_table']}.{r['to_column']}" for r in explicit_rels)
+        lines.append("")
+    implicit_rels = schema_info.get("relationships", {}).get("implicit", [])
+    if implicit_rels:
+        lines.append("INFERRED RELATIONSHIPS:")
+        lines.extend(
+            f"- {r['from_table']}.{r['from_column']} → {r['to_table']}.{r['to_column']} "
+            f"(Type: {r.get('relationship_type', 'N/A')}, Confidence: {r.get('confidence', 'N/A')})"
+            for r in implicit_rels
+        )
+        lines.append("")
+    return lines
+
+
 def format_schema_outputs(schema_info: Dict[str, Any], pretty_json: bool = True) -> Dict[str, str]:
     """
     Formats the schema information into JSON and a human-readable text format.
@@ -697,91 +786,39 @@ def format_schema_outputs(schema_info: Dict[str, Any], pretty_json: bool = True)
     Returns:
         Dictionary with json_output and text_output strings
     """
-    if pretty_json:
-        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False, default=str)
-    else:
-        json_output = json.dumps(schema_info, ensure_ascii=False, default=str)
-
-    text_lines = []
-    # Add header
-    text_lines.append("DATABASE SCHEMA")
-    text_lines.append("=" * 50)
-    text_lines.append("")
-
-    # Add data model summary if available
+    json_output = json.dumps(
+        schema_info,
+        indent=2 if pretty_json else None,
+        ensure_ascii=False,
+        default=str,
+    )
+    text_lines = ["DATABASE SCHEMA", "=" * 50, ""]
     if schema_info.get("data_model_summary"):
         text_lines.append(schema_info["data_model_summary"])
         text_lines.append("\n" + "=" * 50 + "\n")
-
-    # Add detailed table information
     if schema_info.get("tables"):
-        text_lines.append("DETAILED TABLE INFORMATION:")
-        text_lines.append("")
-
+        text_lines.extend(["DETAILED TABLE INFORMATION:", ""])
         for table_name, table_data in sorted(schema_info["tables"].items()):
-            text_lines.append(f"Table: {table_name}")
-            text_lines.append("-" * (len(table_name) + 7))
+            text_lines.extend(_format_table_detail_lines(table_name, table_data))
+    text_lines.extend(_format_relationships_output_lines(schema_info))
+    return {"json_output": json_output, "text_output": "\n".join(text_lines).strip()}
 
-            # Row count
-            row_count = table_data.get("row_count", "Unknown")
-            text_lines.append(f"Row count: {row_count}")
-            text_lines.append("")
 
-            # Columns
-            text_lines.append("Columns:")
-            if table_data.get("columns"):
-                for col_info in table_data["columns"]:
-                    line = f"- {col_info['name']} ({col_info['type']})"
-                    if not col_info.get("nullable", True):
-                        line += ", NOT NULL"
-                    if col_info.get("is_primary_key"):
-                        line += ", Primary Key"
-                    if col_info.get("default") is not None:
-                        line += f", Default: {col_info['default']}"
-                    if col_info.get("comment"):
-                        line += f" /* {col_info['comment']} */"
-                    text_lines.append(line)
-            else:
-                text_lines.append("- (No column information available)")
-
-            # Foreign Keys
-            if table_data.get("foreign_keys"):
-                text_lines.append("\nForeign Keys:")
-                for fk in table_data["foreign_keys"]:
-                    text_lines.append(
-                        f"- {', '.join(fk['constrained_columns'])} → "
-                        f"{fk['referred_table']}({', '.join(fk['referred_columns'])})"
-                    )
-
-            # Indexes
-            if table_data.get("indexes"):
-                text_lines.append("\nIndexes:")
-                for idx in table_data["indexes"]:
-                    unique_str = "UNIQUE " if idx.get("unique") else ""
-                    text_lines.append(f"- {idx['name']}: {unique_str}({', '.join(idx['columns'])})")
-
-            text_lines.append("\n" + "-" * 50 + "\n")
-
-    # Add relationships section
-    explicit_rels = schema_info.get("relationships", {}).get("explicit", [])
-    if explicit_rels:
-        text_lines.append("EXPLICIT RELATIONSHIPS:")
-        for rel in explicit_rels:
-            text_lines.append(f"- {rel['from_table']}.{rel['from_column']} → {rel['to_table']}.{rel['to_column']}")
-        text_lines.append("")
-
-    implicit_rels = schema_info.get("relationships", {}).get("implicit", [])
-    if implicit_rels:
-        text_lines.append("INFERRED RELATIONSHIPS:")
-        for rel in implicit_rels:
-            text_lines.append(
-                f"- {rel['from_table']}.{rel['from_column']} → {rel['to_table']}.{rel['to_column']} "
-                f"(Type: {rel.get('relationship_type', 'N/A')}, Confidence: {rel.get('confidence', 'N/A')})"
-            )
-        text_lines.append("")
-
-    text_output = "\n".join(text_lines).strip()
-    return {"json_output": json_output, "text_output": text_output}
+def _write_atomic_schema_file(target_path: str, content: str, label: str) -> Optional[str]:
+    """Atomically write schema output content to ``target_path`` with 0o600 permissions."""
+    try:
+        temp_path = f"{target_path}.tmp.{os.getpid()}"
+        with open(temp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        try:
+            os.chmod(temp_path, 0o600)
+        except Exception:
+            pass
+        os.replace(temp_path, target_path)
+        return target_path
+    except IOError as exc:
+        print(f"Error writing {label}: {exc}")
+        return None
 
 
 def save_schema_to_files(
@@ -814,58 +851,17 @@ def save_schema_to_files(
     Returns:
         Tuple of (json_file_path, minimal_text_file_path)
     """
-    # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)
-
-    json_path = os.path.join(output_dir, json_filename)
-    text_path = os.path.join(output_dir, text_filename)
-
-    # Always write the structured JSON (used for programmatic access)
-    try:
-        json_output = json.dumps(schema_info, indent=2, ensure_ascii=False, default=str)
-        temp_json = f"{json_path}.tmp.{os.getpid()}"
-        with open(temp_json, "w", encoding="utf-8") as f:
-            f.write(json_output)
-        try:
-            os.chmod(temp_json, 0o600)
-        except Exception:
-            pass
-        os.replace(temp_json, json_path)
-    except IOError as e:
-        print(f"Error writing JSON file: {e}")
-        json_path = None  # type: ignore
-
-    # Always write the minimal schema (used by default for LLM queries)
-    try:
-        minimal_text = format_schema_minimal(schema_info)
-        temp_text = f"{text_path}.tmp.{os.getpid()}"
-        with open(temp_text, "w", encoding="utf-8") as f:
-            f.write(minimal_text)
-        try:
-            os.chmod(temp_text, 0o600)
-        except Exception:
-            pass
-        os.replace(temp_text, text_path)
-    except IOError as e:
-        print(f"Error writing minimal schema file: {e}")
-        text_path = None  # type: ignore
-
-    # Optionally write the full verbose schema (only when --all is requested)
+    json_output = json.dumps(schema_info, indent=2, ensure_ascii=False, default=str)
+    json_path = _write_atomic_schema_file(os.path.join(output_dir, json_filename), json_output, "JSON file")
+    text_path = _write_atomic_schema_file(
+        os.path.join(output_dir, text_filename), format_schema_minimal(schema_info), "minimal schema file"
+    )
     if mode == "full":
-        full_text_path = os.path.join(output_dir, "schema_full.txt")
-        try:
-            outputs = format_schema_outputs(schema_info, pretty_json=False)
-            temp_full = f"{full_text_path}.tmp.{os.getpid()}"
-            with open(temp_full, "w", encoding="utf-8") as f:
-                f.write(outputs["text_output"])
-            try:
-                os.chmod(temp_full, 0o600)
-            except Exception:
-                pass
-            os.replace(temp_full, full_text_path)
-        except IOError as e:
-            print(f"Error writing full schema file: {e}")
-
+        outputs = format_schema_outputs(schema_info, pretty_json=False)
+        _write_atomic_schema_file(
+            os.path.join(output_dir, "schema_full.txt"), outputs["text_output"], "full schema file"
+        )
     return json_path, text_path  # type: ignore
 
 
