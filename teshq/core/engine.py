@@ -166,6 +166,9 @@ class TeshEngine:
 
         if self._custom_engine is not None:
             from teshq.core.connection import connection_manager
+            from teshq.core.readonly import enforce_engine_readonly
+
+            enforce_engine_readonly(self._custom_engine, self._db_url)
             reg_name = self._connection_name or "default"
             connection_manager._engines[f"{reg_name}:{self._db_url}"] = self._custom_engine
 

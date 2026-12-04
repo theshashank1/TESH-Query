@@ -65,6 +65,8 @@ def calculate_delay(attempt: int, config: RetryConfig) -> float:
 
 def is_retryable(exception: Exception, config: RetryConfig) -> bool:
     """Determine if an exception should trigger a retry."""
+    if getattr(exception, "retryable", None) is False:
+        return False
     # Explicit retry control
     if isinstance(exception, RetryableError):
         return True

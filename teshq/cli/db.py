@@ -820,7 +820,9 @@ def _resolve_add_connection_url(
 ) -> str:
     """Resolve database URL from positional arg, structured flags, or interactive wizard."""
     if db_url:
-        return db_url
+        from teshq.core.connection import _resolve_sqlite_url_if_needed
+
+        return _resolve_sqlite_url_if_needed(db_url)
     from teshq.cli.config import _build_db_url_from_flags, configure_database_interactive
 
     if any([db_type, host, port, user, password, database]):

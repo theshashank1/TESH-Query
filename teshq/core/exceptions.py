@@ -53,6 +53,12 @@ class DatabaseConnectionError(TeshqError):
     """Raised for transient or permanent database connectivity failures."""
 
 
+class ReadOnlyEnforcementError(DatabaseConnectionError):
+    """Raised when engine/driver read-only mode cannot be established, verified, or is violated."""
+
+    retryable: bool = False
+
+
 class LLMRateLimitError(TeshqError):
     """Raised when the LLM provider returns a rate-limit (HTTP 429) error.
 

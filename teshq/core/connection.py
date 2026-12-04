@@ -8,6 +8,7 @@ to ensure reliable database operations under production conditions.
 import atexit
 import os
 import re
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -102,10 +103,19 @@ def _atomic_write_yaml(dest: Path, content: str) -> None:
 
 
 def _resolve_sqlite_url_if_needed(url: str) -> str:
-    """Recover missing leading slash on POSIX SQLite URLs without breaking existing relative paths."""
-    if url.lower().startswith("sqlite"):
+    """Recover missing sqlite:// scheme or leading POSIX slash on SQLite paths cleanly."""
+    clean = (url or "").strip()
+    if clean.lower().startswith("sqlite"):
         from teshq.core.connectors import SQLiteConnector
-        return SQLiteConnector().normalize_url(url)
+        return SQLiteConnector().normalize_url(clean)
+    if "://" not in clean and (
+        clean == ":memory:"
+        or clean.lower().endswith((".db", ".sqlite", ".sqlite3"))
+        or os.path.exists(clean)
+        or (not sys.platform.startswith("win") and os.path.exists("/" + clean.lstrip("/")))
+    ):
+        from teshq.core.connectors import SQLiteConnector
+        return SQLiteConnector.build_url(clean)
     return url
 
 
@@ -370,13 +380,21 @@ class ConnectionManager:
                     return engine
 
                 except ValueError as e:
-                    # Safety fallback — should rarely trigger now that GenericSQLAlchemyConnector exists
+                    # Safety fallback — enforce read-only strictly on fallback engines as well
+                    from teshq.core.readonly import enforce_engine_readonly
+
                     logger.warning(f"Connector fallback triggered: {e}")
                     database_url, engine_args = self._get_engine_args(database_url)
                     engine = create_engine(database_url, **engine_args)
+                    is_sqlite = database_url.lower().startswith("sqlite")
+                    enforce_engine_readonly(
+                        engine,
+                        database_url,
+                        apply_sqlite_pragmas=is_sqlite,
+                    )
                     self._engines[cache_key] = engine
                     self._setup_metrics_listeners(engine, engine_name)
-                    if database_url.startswith("sqlite"):
+                    if is_sqlite:
                         self._setup_sqlite_optimizations(engine)
 
                     logger.info("Database engine created (fallback mode)", engine_name=engine_name)
@@ -384,11 +402,19 @@ class ConnectionManager:
 
     def _get_engine_args(self, database_url: str) -> tuple[str, Dict[str, Any]]:
         """Get the appropriate database_url and arguments for creating a SQLAlchemy engine."""
-        if database_url.startswith("sqlite"):
+        if database_url.lower().startswith("sqlite"):
+            from teshq.core.readonly import build_sqlite_readonly_creator, is_sqlite_memory_url
+
+            if is_sqlite_memory_url(database_url):
+                return database_url, {
+                    "poolclass": StaticPool,
+                    "echo": self.config.echo,
+                    "connect_args": {"check_same_thread": False},
+                }
             return database_url, {
                 "poolclass": StaticPool,
                 "echo": self.config.echo,
-                "connect_args": {"check_same_thread": False},
+                "creator": build_sqlite_readonly_creator(database_url, timeout=self.config.connect_timeout),
             }
         else:
             # Append connect_timeout to the URL for non-SQLite databases
@@ -441,11 +467,14 @@ class ConnectionManager:
             ConnectionManager._apply_mssql_timeout(connection, timeout_seconds)
             return
 
+        from teshq.core.readonly import readonly_internal_bypass
+
         stmt = ConnectionManager._build_timeout_statement(db_type, database_url, timeout_seconds)
         if not stmt:
             return
         try:
-            connection.execute(text(stmt))
+            with readonly_internal_bypass():
+                connection.execute(text(stmt))
         except SQLAlchemyError:
             try:
                 connection.rollback()
@@ -454,10 +483,12 @@ class ConnectionManager:
 
     @contextmanager
     def get_connection(self, database_url_or_name: str, engine_name: str = "default"):
-        """Get a database connection with automatic cleanup.
+        """Get a database connection with automatic cleanup and verified read-only mode.
 
         Supports both raw database URLs and registered named connections.
         """
+        from teshq.core.readonly import ensure_connection_readonly
+
         target_url = database_url_or_name
         target_engine_name = engine_name
         if database_url_or_name in self._connections:
@@ -470,6 +501,7 @@ class ConnectionManager:
         try:
             with log_operation("get_database_connection", engine_name=target_engine_name):
                 connection = engine.connect()
+                ensure_connection_readonly(connection, target_url)
                 if not target_url.startswith(("sqlite", "duckdb", "delta", "deltalake", "lakehouse", "parquet")):
                     self._set_query_timeout(connection, target_url, self.config.query_timeout)
                 yield connection

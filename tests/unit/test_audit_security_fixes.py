@@ -113,10 +113,13 @@ class TestExecuteQueryFirewall:
         assert len(res) == 1
         assert res.results[0]["name"] == "alpha"
 
-        # Explicit opt-out permits constrained DELETE ... WHERE
-        client.execute_query("DELETE FROM items WHERE id = :id", parameters={"id": 1}, read_only=False)
+        # Even with read_only=False opt-out, mandatory engine-level read-only enforcement rejects DELETE
+        from teshq.core.exceptions import ReadOnlyEnforcementError
+
+        with pytest.raises(ReadOnlyEnforcementError):
+            client.execute_query("DELETE FROM items WHERE id = :id", parameters={"id": 1}, read_only=False)
         res_after = client.execute_query("SELECT id FROM items")
-        assert len(res_after) == 0
+        assert len(res_after) == 1
 
 
 class TestCredentialMaskingHardening:

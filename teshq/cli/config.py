@@ -772,8 +772,10 @@ def _resolve_db_updates(
     """Process DB flag or interactive DB configuration."""
     if db_url:
         with section("Database Configuration"):
+            from teshq.core.connection import _resolve_sqlite_url_if_needed
+
             info("Using provided database URL.")
-            return SQLiteConnector().normalize_url(db_url) if db_url.lower().startswith("sqlite") else db_url
+            return _resolve_sqlite_url_if_needed(db_url)
 
     if force_configure_db:
         with section("Database Configuration"):
@@ -1320,8 +1322,24 @@ def _validate_live_llm(config_data: Dict[str, Any]) -> None:
         raise typer.Exit(1)
 
 
+def _ensure_default_storage_dirs(config_data: Dict[str, Any]) -> None:
+    """Ensure default ~/.teshq storage subdirs exist when configured to their defaults."""
+    from pathlib import Path
+    from teshq.config.paths import TESHQ_DIR
+
+    default_dirs = {
+        "OUTPUT_PATH": str((TESHQ_DIR / "output").resolve()),
+        "FILE_STORE_PATH": str((TESHQ_DIR / "files").resolve()),
+    }
+    for key, default_path in default_dirs.items():
+        val = config_data.get(key)
+        if val and str(Path(val).expanduser().resolve()) == default_path:
+            Path(default_path).mkdir(parents=True, exist_ok=True)
+
+
 def _assess_readiness(config_data: Dict[str, Any]) -> None:
     """Evaluate production readiness checks and report warnings or blockers."""
+    _ensure_default_storage_dirs(config_data)
     with section("Production Readiness Assessment"):
         info("Evaluating production readiness...")
         is_ready, issues = validate_production_readiness(

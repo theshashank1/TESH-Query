@@ -1,3 +1,4 @@
+import os
 import sys
 import warnings
 
@@ -22,7 +23,7 @@ from typing import Optional  # noqa: E402
 import typer  # noqa: E402
 from sqlalchemy.exc import SQLAlchemyError  # noqa: E402
 
-from teshq.cli import analytics, config, db, query, local, bench, model, chat  # noqa: E402
+from teshq.cli import analytics, config, db, query, local, bench, model, chat, tui  # noqa: E402
 from teshq.utils.logging import configure_global_logger  # noqa: E402
 
 try:
@@ -58,11 +59,13 @@ app = typer.Typer(
     help=(
         "TESH-Query: Autonomous Natural Language SQL Exploration Engine.\n\n"
         "Quick start:\n\n"
-        "  1. teshq chat                 # launch interactive natural language terminal\n\n"
-        "  2. teshq query \"your question\" # run single natural language query\n\n"
-        "  3. teshq db explore           # view database schema in a visual tree\n\n"
-        "  4. teshq config --db          # configure database connection URL\n\n"
+        "  1. teshq ui                   # launch interactive Terminal Studio GUI\n\n"
+        "  2. teshq chat                 # launch interactive natural language terminal\n\n"
+        "  3. teshq query \"your question\" # run single natural language query\n\n"
+        "  4. teshq db explore           # view database schema in a visual tree\n\n"
+        "  5. teshq config --wizard      # configure database & AI in 30 seconds\n\n"
         "Tips:\n\n"
+        "  • Run bare 'teshq' in a terminal to open the interactive Studio GUI.\n\n"
         "  • Use 'teshq chat' for conversational follow-ups and slash commands.\n\n"
         "  • Set NO_COLOR=1 to disable coloured output (CI / piped output).\n\n"
         "  • Use --verbose to write detailed logs to ~/.teshq/logs/ for debugging.\n"
@@ -85,6 +88,9 @@ def _callback(
     verbose: bool = typer.Option(
         False, "--verbose", help="Write detailed logs to ~/.teshq/logs/ for debugging."
     ),
+    no_ui: bool = typer.Option(
+        False, "--no-ui", help="Print status summary instead of launching the interactive Studio GUI."
+    ),
 ):
     """TESH-Query CLI — autonomous natural language to SQL."""
     configure_global_logger(enable_cli_output=verbose)
@@ -106,8 +112,13 @@ def _callback(
         typer.echo("LinkedIn: https://www.linkedin.com/in/gunda-shashank/")
         raise typer.Exit()
 
-    # If invoked with no subcommand, show minimal welcome
+    # Launch interactive Terminal Studio GUI on live TTY terminals unless disabled
     if ctx.invoked_subcommand is None:
+        is_live_tty = sys.stdin.isatty() and sys.stdout.isatty()
+        if is_live_tty and not no_ui and not os.environ.get("TESHQ_NO_TUI"):
+            tui.TerminalStudio().run()
+            raise typer.Exit()
+
         from teshq.cli.ui.banner import print_hero_banner, print_hud
         from teshq.cli.chat import _get_env_summary
         from teshq.cli.ui.theme import console, Colors, Icons
@@ -120,10 +131,11 @@ def _callback(
 
         # Clean command list — no panels, no borders
         commands = [
+            ("teshq ui",                "Interactive Terminal Studio GUI"),
             ("teshq chat",              "Interactive conversational terminal"),
             ('teshq query "..."',       "Single natural language query"),
             ("teshq db explore",        "Explore database schema"),
-            ("teshq config --db",       "Configure database connection"),
+            ("teshq config --wizard",   "Guided DB & AI setup wizard"),
             ("teshq --help",            "All commands and options"),
         ]
 
@@ -149,6 +161,8 @@ def _callback(
 
 
 # Register sub-typers
+app.add_typer(tui.app, name="ui", help="Launch interactive Terminal Studio GUI.")
+app.add_typer(tui.app, name="studio", help="Alias for 'teshq ui'.")
 app.add_typer(chat.app, name="chat", help="Launch interactive multi-turn SQL chat session.")
 app.add_typer(chat.app, name="repl", help="Alias for 'teshq chat'.")
 app.add_typer(db.app, name="db", help="Manage database connections and schema introspection.")

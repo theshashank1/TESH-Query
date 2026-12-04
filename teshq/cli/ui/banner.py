@@ -121,7 +121,31 @@ def print_hud(
 #  SUGGESTED PROMPTS — Anti-blank-slate
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
+def build_contextual_prompts(table_names: Optional[List[str]] = None) -> List[str]:
+    """Generate 3 approachable starter questions from actual cached schema table names."""
+    clean_tables = [t for t in (table_names or []) if isinstance(t, str) and t.strip()]
+    if not clean_tables:
+        return [
+            "Show me top 5 customers by total revenue",
+            "Which products are low on inventory or out of stock?",
+            "Compare monthly orders this quarter vs last quarter",
+        ]
+    first = clean_tables[0]
+    prompts = [f"Show the first 10 rows from {first}"]
+    if len(clean_tables) >= 2:
+        second = clean_tables[1]
+        prompts.append(f"Compare record counts between {first} and {second}")
+        prompts.append(f"Summarize key metrics across {first} and {second}")
+    else:
+        prompts.append(f"How many total rows are in {first}?")
+        prompts.append(f"Summarize distinct distributions in {first}")
+    return prompts
+
+
+def print_suggested_prompts(
+    prompts: Optional[List[str]] = None,
+    table_names: Optional[List[str]] = None,
+) -> None:
     """
     Display example queries to eliminate blank-slate anxiety.
 
@@ -129,11 +153,7 @@ def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
     communicates "you can type things like this."
     """
     if not prompts:
-        prompts = [
-            "Show me top 5 customers by total revenue",
-            "Which products are low on inventory or out of stock?",
-            "Compare monthly orders this quarter vs last quarter",
-        ]
+        prompts = build_contextual_prompts(table_names)
 
     console.print()
     console.print(

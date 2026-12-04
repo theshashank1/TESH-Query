@@ -208,6 +208,15 @@ def _diagnose_error(
 
     diagnosis_rules = (
         (
+            ("read-only", "readonly", "not authorized", "mutation keyword"),
+            "Read-Only Protection Blocked Mutation",
+            [
+                "All connections run in strict engine-level read-only mode to protect data",
+                "Ask a read-only SELECT / WITH question instead",
+                "Export query outputs safely using --save-csv or /export",
+            ],
+        ),
+        (
             ("connection", "refused", "password"),
             "Database Connection Failed",
             [

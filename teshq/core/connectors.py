@@ -109,14 +109,17 @@ class PostgreSQLConnector(DatabaseConnector):
         if "+asyncpg" in lower_url:
             connect_args: Dict[str, Any] = {
                 "timeout": connect_timeout,
-                "server_settings": {"statement_timeout": "300000"},
+                "server_settings": {
+                    "statement_timeout": "300000",
+                    "default_transaction_read_only": "on",
+                },
             }
         elif "+pg8000" in lower_url:
             connect_args = {"timeout": connect_timeout}
         else:
             connect_args = {
                 "connect_timeout": connect_timeout,
-                "options": "-c statement_timeout=300000",  # 5 minutes
+                "options": "-c default_transaction_read_only=on -c statement_timeout=300000",  # 5 minutes
             }
 
         return {
@@ -244,17 +247,24 @@ class SQLiteConnector(DatabaseConnector):
     """SQLite database connector."""
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Get SQLite-specific engine arguments."""
+        """Get SQLite-specific engine arguments enforcing URI mode=ro for file databases."""
         from sqlalchemy.pool import NullPool
-        is_memory = ":memory:" in url
-        return {
+        from teshq.core.readonly import build_sqlite_readonly_creator, is_sqlite_memory_url
+
+        is_memory = is_sqlite_memory_url(url)
+        timeout = config.get("connect_timeout", 20)
+        args: Dict[str, Any] = {
             "poolclass": StaticPool if is_memory else NullPool,
             "echo": config.get("echo", False),
-            "connect_args": {
-                "check_same_thread": False,
-                "timeout": config.get("connect_timeout", 20),
-            }
         }
+        if is_memory:
+            args["connect_args"] = {
+                "check_same_thread": False,
+                "timeout": timeout,
+            }
+        else:
+            args["creator"] = build_sqlite_readonly_creator(url, timeout=timeout)
+        return args
 
     def test_connection_query(self) -> str:
         return "SELECT sqlite_version()"
@@ -469,10 +479,13 @@ class DuckDBConnector(DatabaseConnector):
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
         from sqlalchemy.pool import NullPool
-        return {
+        args: Dict[str, Any] = {
             "poolclass": NullPool,
             "echo": config.get("echo", False),
         }
+        if ":memory:" not in (url or "").lower():
+            args["connect_args"] = {"read_only": True}
+        return args
 
     def test_connection_query(self) -> str:
         return "SELECT version()"
@@ -893,11 +906,14 @@ class DeltaLakeConnector(DatabaseConnector):
 
         @event.listens_for(eng, "connect")
         def _setup_delta(dbapi_con, rec):
-            has_delta_ext = _load_duckdb_extension(dbapi_con, "delta")
-            if is_cloud:
-                _load_duckdb_extension(dbapi_con, "httpfs")
-            for tbl_name, tbl_path in delta_tables.items():
-                _mount_delta_table(dbapi_con, tbl_name, tbl_path, has_delta_ext)
+            from teshq.core.readonly import readonly_internal_bypass
+
+            with readonly_internal_bypass():
+                has_delta_ext = _load_duckdb_extension(dbapi_con, "delta")
+                if is_cloud:
+                    _load_duckdb_extension(dbapi_con, "httpfs")
+                for tbl_name, tbl_path in delta_tables.items():
+                    _mount_delta_table(dbapi_con, tbl_name, tbl_path, has_delta_ext)
 
         return eng
 
@@ -960,17 +976,20 @@ class LakehouseConnector(DatabaseConnector):
 
         @event.listens_for(eng, "connect")
         def _setup_parquet(dbapi_con, rec):
-            if is_cloud:
-                _load_duckdb_extension(dbapi_con, "httpfs")
-            for tbl_name, tbl_path in parquet_tables.items():
-                quoted_tbl = f'"{tbl_name.replace(chr(34), chr(34) * 2)}"'
-                escaped_path = str(tbl_path).replace("'", "''")
-                try:
-                    dbapi_con.execute(
-                        f"CREATE OR REPLACE VIEW {quoted_tbl} AS SELECT * FROM read_parquet('{escaped_path}')"
-                    )
-                except Exception as exc:
-                    logger.warning(f"Could not mount parquet view for {tbl_name} from {tbl_path}: {exc}")
+            from teshq.core.readonly import readonly_internal_bypass
+
+            with readonly_internal_bypass():
+                if is_cloud:
+                    _load_duckdb_extension(dbapi_con, "httpfs")
+                for tbl_name, tbl_path in parquet_tables.items():
+                    quoted_tbl = f'"{tbl_name.replace(chr(34), chr(34) * 2)}"'
+                    escaped_path = str(tbl_path).replace("'", "''")
+                    try:
+                        dbapi_con.execute(
+                            f"CREATE OR REPLACE VIEW {quoted_tbl} AS SELECT * FROM read_parquet('{escaped_path}')"
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Could not mount parquet view for {tbl_name} from {tbl_path}: {exc}")
 
         return eng
 
@@ -1151,17 +1170,20 @@ class UnifiedDatabaseConnector:
             ValueError: If database type is not supported
             ImportError: If required database driver is not installed
         """
+        from teshq.core.readonly import enforce_engine_readonly
+
         config = config or {}
         connector = cls.get_connector(url)
+        db_type = cls.detect_database_type(url)
 
         # Check for custom engine provider (e.g. Delta Lake, Parquet Lakehouse)
         custom_engine = connector.create_custom_engine(url, config, **kwargs)
         if custom_engine is not None:
             logger.info(
                 "Creating specialized data engine",
-                database_type=cls.detect_database_type(url),
+                database_type=db_type,
             )
-            return custom_engine
+            return enforce_engine_readonly(custom_engine, url)
 
         # Check for required packages
         required_packages = connector.get_required_packages()
@@ -1188,11 +1210,16 @@ class UnifiedDatabaseConnector:
 
         logger.info(
             "Creating database engine",
-            database_type=cls.detect_database_type(url),
+            database_type=db_type,
             pool_class=engine_args.get("poolclass", "default").__name__ if engine_args.get("poolclass") else "default"
         )
 
-        return create_engine(normalized_url, **engine_args)
+        engine = create_engine(normalized_url, **engine_args)
+        return enforce_engine_readonly(
+            engine,
+            normalized_url,
+            apply_sqlite_pragmas=(db_type == "sqlite"),
+        )
 
     @staticmethod
     def _execute_probe_query(conn: Any, primary_query: str) -> Any:

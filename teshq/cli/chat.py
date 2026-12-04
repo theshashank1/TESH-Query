@@ -170,35 +170,66 @@ def _resolve_db_url_from_config(connection: Optional[str]) -> Optional[str]:
         return None
 
 
+def _read_table_count_from_json(json_path: Path) -> Optional[int]:
+    """Read table count from a schema JSON payload if valid and non-empty."""
+    if not json_path.exists():
+        return None
+    try:
+        with open(json_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        tables_dict = data.get("tables", {}) if isinstance(data, dict) else {}
+        return len(tables_dict) if tables_dict else None
+    except Exception:
+        return None
+
+
+def _read_table_count_from_txt(schema_path: Path) -> Optional[int]:
+    """Read table count from minimal or legacy schema text files."""
+    if not schema_path.exists():
+        return None
+    import re
+
+    content = schema_path.read_text(encoding="utf-8", errors="ignore")
+    header_match = re.search(r"^--\s*(\d+)\s+table\(s\)", content, re.MULTILINE)
+    if header_match:
+        return int(header_match.group(1))
+    tables = [line for line in content.splitlines() if line.startswith(("TABLE ", "Table "))]
+    return len(tables) if tables else None
+
+
 def _count_cached_tables(db_url: Optional[str]) -> Optional[int]:
-    """Count cached schema tables from schema.txt or JSON schema cache."""
+    """Count cached schema tables from per-DB/global schema.json, schema.txt, or cache files."""
+    import hashlib
     from teshq.config.paths import SCHEMA_DIR, get_db_schema_path, get_schema_path
 
-    candidates: List[Path] = []
+    json_candidates: List[Path] = []
+    txt_candidates: List[Path] = []
     if db_url:
-        candidates.append(get_db_schema_path(db_url).parent / "schema.txt")
-    candidates.append(get_schema_path("schema.txt"))
+        per_db_dir = get_db_schema_path(db_url).parent
+        json_candidates.append(per_db_dir / "schema.json")
+        txt_candidates.append(per_db_dir / "schema.txt")
+    json_candidates.append(get_schema_path("schema.json"))
+    txt_candidates.append(get_schema_path("schema.txt"))
 
-    for schema_path in candidates:
-        if not schema_path.exists():
-            continue
-        content = schema_path.read_text(encoding="utf-8", errors="ignore")
-        tables = [line for line in content.splitlines() if line.startswith(("TABLE ", "Table "))]
-        if tables:
-            return len(tables)
+    for path in json_candidates:
+        if (count := _read_table_count_from_json(path)) is not None:
+            return count
+
+    for path in txt_candidates:
+        if (count := _read_table_count_from_txt(path)) is not None:
+            return count
 
     if not SCHEMA_DIR.exists():
         return None
 
-    for candidate in sorted(SCHEMA_DIR.glob("schema_cache_*.json"), key=os.path.getmtime, reverse=True):
-        try:
-            with open(candidate, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            tables_dict = data.get("tables", {}) if isinstance(data, dict) else {}
-            if tables_dict:
-                return len(tables_dict)
-        except Exception:
-            continue
+    pattern = (
+        f"schema_cache_*_{hashlib.md5(db_url.encode()).hexdigest()}.json"
+        if db_url
+        else "schema_cache_*.json"
+    )
+    for candidate in sorted(SCHEMA_DIR.glob(pattern), key=os.path.getmtime, reverse=True):
+        if (count := _read_table_count_from_json(candidate)) is not None:
+            return count
     return None
 
 
@@ -971,6 +1002,57 @@ def _cmd_search(parts: List[str], state: _ReplState) -> Optional[str]:
     return None
 
 
+def _cmd_preview(parts: List[str], state: _ReplState) -> Optional[str]:
+    table_name = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
+    if not table_name:
+        console.print(f"  [{Colors.TEXT_TERTIARY}]Usage: /preview <table_name>[/{Colors.TEXT_TERTIARY}]\n")
+        return None
+    if not state.target_db_url:
+        console.print(f"  [{Colors.WARNING}]{Icons.warn()} Configure a database connection first.[/{Colors.WARNING}]\n")
+        return None
+    try:
+        from teshq.cli.db import _build_preview_query
+        from teshq.core.connection import connection_manager
+
+        sql = _build_preview_query(table_name, 10, state.target_db_url)
+        rows = connection_manager.execute_query_with_timeout(
+            state.target_db_url,
+            sql,
+            engine_name=state.connection or "default",
+        )
+        console.print()
+        if not rows:
+            console.print(f"  [{Colors.TEXT_MUTED}]Table '{table_name}' contains 0 rows.[/{Colors.TEXT_MUTED}]\n")
+            return None
+        headers = list(rows[0].keys())
+        data = [[r[h] for h in headers] for r in rows]
+        console.print(render_results_table(headers=headers, rows=data, title=f"Preview: {table_name}"))
+        console.print()
+    except Exception as exc:
+        print_error_card(exc, context=f"Preview ({table_name})")
+    return None
+
+
+def _cmd_ui(_parts: List[str], state: _ReplState) -> Optional[str]:
+    from teshq.cli.tui import TerminalStudio
+
+    studio = TerminalStudio(initial_view="ask")
+    if state.connection:
+        studio.state.active_connection = state.connection
+    studio.run()
+    clear_terminal_screen()
+    print_status_bar(
+        db_status=state.db_status,
+        db_type=state.db_type,
+        db_name=state.db_name,
+        llm_model=state.llm_name,
+        schema_tables_count=state.table_count,
+        session_queries=state.session_queries,
+    )
+    console.print()
+    return None
+
+
 _SLASH_HANDLERS: Dict[str, Callable[[List[str], _ReplState], Optional[str]]] = {
     "/help": _cmd_help,
     "/?": _cmd_help,
@@ -986,9 +1068,12 @@ _SLASH_HANDLERS: Dict[str, Callable[[List[str], _ReplState], Optional[str]]] = {
     "/federate": _cmd_cross,
     "/tables": _cmd_tables,
     "/schema": _cmd_tables,
+    "/preview": _cmd_preview,
     "/sql": _cmd_sql,
     "/export": _cmd_export,
     "/model": _cmd_model,
+    "/ui": _cmd_ui,
+    "/studio": _cmd_ui,
     "/copy": _cmd_copy,
     "/rerun": _cmd_rerun,
     "/retry": _cmd_rerun,
@@ -1056,6 +1141,21 @@ def _execute_nl_query(user_input: str, state: _ReplState) -> None:
         block.print()
 
 
+def _get_cached_table_names(db_url: Optional[str]) -> List[str]:
+    """Return sorted cached table names cleanly without opening DB connections."""
+    try:
+        from teshq.config.paths import get_db_schema_path
+        from teshq.core.schema_graph import SchemaGraph
+
+        if db_url:
+            schema_file = get_db_schema_path(db_url).parent / "schema.json"
+            if schema_file.exists():
+                return sorted(SchemaGraph.from_schema_file(str(schema_file)).get_all_tables())
+        return sorted(SchemaGraph.from_schema_file().get_all_tables())
+    except Exception:
+        return []
+
+
 def _create_initial_state(
     connection: Optional[str],
     provider_override: Optional[str],
@@ -1068,7 +1168,7 @@ def _create_initial_state(
     )
     print_hud(db_status=db_status, db_type=db_type, llm_model=llm_name, schema_tables_count=table_count)
     console.print()
-    print_suggested_prompts()
+    print_suggested_prompts(table_names=_get_cached_table_names(target_db_url))
     console.print()
 
     state = _ReplState(

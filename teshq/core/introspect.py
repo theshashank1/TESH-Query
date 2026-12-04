@@ -50,10 +50,20 @@ def _create_introspect_engine(resolved_url: str, schema_name: Optional[str]) -> 
         if not is_memory and not os.path.exists(sqlite_path):
             raise FileNotFoundError(f"SQLite database file not found: {sqlite_path}")
 
+    from teshq.core.readonly import build_sqlite_readonly_creator, enforce_engine_readonly, is_sqlite_memory_url
+
     try:
         engine = UnifiedDatabaseConnector.create_engine(resolved_url, {"echo": False})
     except (ValueError, ImportError):
-        engine = create_engine(resolved_url, echo=False)
+        if dialect == SQLDialect.SQLITE and not is_sqlite_memory_url(resolved_url):
+            engine = create_engine(
+                resolved_url,
+                echo=False,
+                creator=build_sqlite_readonly_creator(resolved_url),
+            )
+        else:
+            engine = create_engine(resolved_url, echo=False)
+        engine = enforce_engine_readonly(engine, resolved_url)
     return resolved_url, dialect, engine
 
 

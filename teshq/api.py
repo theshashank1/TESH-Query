@@ -177,6 +177,10 @@ class TeshQuery:
         self.auto_save_config = auto_save_config
 
         self._validate_init_configuration()
+        if self._custom_engine is not None:
+            from teshq.core.readonly import enforce_engine_readonly
+
+            enforce_engine_readonly(self._custom_engine, self.db_url)
         self._engine: Optional[TeshEngine] = None
         self._schema_cache = None
 
@@ -431,8 +435,19 @@ class TeshQuery:
                 field="sql",
             )
 
+        exec_engine_name = "default"
+        if self._custom_engine is not None and not connection:
+            from teshq.core.readonly import enforce_engine_readonly
+
+            enforce_engine_readonly(self._custom_engine, target_url)
+            exec_engine_name = self._connection_name or "default"
+            connection_manager._engines[f"{exec_engine_name}:{target_url}"] = self._custom_engine
+
         raw_results = execute_sql_query(
-            db_url=target_url, query=sql_query, parameters=parameters or {}
+            db_url=target_url,
+            query=sql_query,
+            parameters=parameters or {},
+            engine_name=connection or exec_engine_name,
         )
         return QueryResult(
             results=raw_results,
