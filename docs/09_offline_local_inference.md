@@ -72,8 +72,8 @@ Force local inference on any query:
 teshq query "Show monthly active users" --local
 ```
 
-### 2. In Interactive Terminal (`teshq chat`)
-Hot-swap to the local model while in session:
+### 2. In Interactive Studio (`teshq ui`)
+Switch provider routing in the Ask view (`[l]`) to `LOCAL`:
 
 ```text
 /model local

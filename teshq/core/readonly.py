@@ -94,13 +94,18 @@ _SQLITE_SCALAR_READ_PRAGMAS = frozenset({
 
 _SQLITE_ALL_READ_PRAGMAS = _SQLITE_TABLE_ARG_PRAGMAS | _SQLITE_SCALAR_READ_PRAGMAS
 
+# Mutation/admin verbs that are never valid anywhere in read-only SQL expressions/CTEs
 _BLOCKED_SQL_VERBS = frozenset({
     "INSERT", "UPDATE", "DELETE", "REPLACE", "UPSERT", "MERGE",
-    "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "COMMENT",
+    "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME",
     "GRANT", "REVOKE", "DENY", "ATTACH", "DETACH", "VACUUM", "REINDEX",
-    "ANALYZE", "COPY", "EXPORT", "IMPORT", "LOAD", "UNLOAD", "PUT", "GET",
-    "CALL", "EXEC", "EXECUTE", "DO", "PREPARE", "DEALLOCATE",
-    "SET", "RESET", "USE", "LOCK", "UNLOCK", "SHUTDOWN",
+    "ANALYZE", "COPY", "CALL", "EXEC", "EXECUTE", "DO", "PRAGMA", "SHUTDOWN",
+})
+
+# Session/DDL verbs forbidden as top-level statements (though safe if referenced as column identifiers in SELECT)
+_TOP_LEVEL_BLOCKED_VERBS = _BLOCKED_SQL_VERBS | frozenset({
+    "COMMENT", "EXPORT", "IMPORT", "LOAD", "UNLOAD", "PUT", "GET",
+    "PREPARE", "DEALLOCATE", "SET", "RESET", "USE", "LOCK", "UNLOCK",
     "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
 })
 
@@ -582,12 +587,28 @@ def _has_select_into_clause(sig: list, token_mod: Any) -> bool:
     return False
 
 
+def _tok_upper(tok: Any) -> str:
+    """Return normalized uppercase string for a sqlparse token."""
+    return (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+
+
 def _validate_diagnostic_statement(first_u: str, sig: list, token_mod: Any) -> Tuple[bool, str]:
     """Validate read-only SHOW/DESCRIBE/EXPLAIN diagnostic commands contain no mutations."""
-    blocked = _has_forbidden_sql_tokens(sig[1:], token_mod)
+    start_idx = 1
+    if (
+        first_u == "SHOW"
+        and len(sig) >= 3
+        and _tok_upper(sig[1][0]) == "CREATE"
+        and _tok_upper(sig[2][0]) in ("TABLE", "VIEW")
+    ):
+        # Allow MySQL schema reflection: SHOW CREATE TABLE/VIEW <ident>
+        start_idx = 3
+
+    tail = sig[start_idx:]
+    blocked = _has_forbidden_sql_tokens(tail, token_mod)
     if blocked:
         return False, f"Forbidden SQL inside {first_u}: {blocked}"
-    if _contains_disallowed_mutation(sig[1:], token_mod):
+    if _contains_disallowed_mutation(tail, token_mod):
         return False, f"Mutation keyword forbidden inside {first_u}"
     return True, "ok"
 
@@ -610,6 +631,8 @@ def is_statement_allowed_under_readonly(sql: str) -> Tuple[bool, str]:
     first_u = (getattr(sig[0][0], "normalized", None) or sig[0][0].value or "").strip().upper()
     if first_u == "PRAGMA":
         return _validate_pragma_tokens(sig)
+    if first_u in _TOP_LEVEL_BLOCKED_VERBS:
+        return False, f"Forbidden write or session-override SQL: blocked keyword '{first_u}'"
     if first_u in ("SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
         return _validate_diagnostic_statement(first_u, sig, T)
     if _contains_disallowed_mutation(sig, T):

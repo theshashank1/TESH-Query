@@ -1,11 +1,15 @@
+from __future__ import annotations
+
 import time
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 import warnings
 from pathlib import Path
 
-import pandas as pd
 import typer
 from sqlalchemy.exc import SQLAlchemyError
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from teshq.cli.logging import CLILogger
 from teshq.cli.ui import (
@@ -271,7 +275,7 @@ def _resolve_nl_request_input(natural_language_request: Optional[str]) -> str:
     except (KeyboardInterrupt, typer.Abort):
         raise typer.Exit(0)
     if not entered or not entered.strip():
-        tip("No query provided. Run 'teshq query \"your question\"' or 'teshq chat' for interactive mode.")
+        tip("No query provided. Run 'teshq query \"your question\"' or 'teshq ui' for interactive mode.")
         raise typer.Exit(0)
     return entered
 

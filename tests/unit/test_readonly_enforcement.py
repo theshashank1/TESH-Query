@@ -478,3 +478,89 @@ class TestMultiDialectReadOnlyEnforcement:
             pool_engine.dispose()
 
         assert hashlib.sha256(db_file.read_bytes()).hexdigest() == orig_hash
+
+    def test_live_duckdb_file_readonly_enforcement(self, tmp_path):
+        duckdb = pytest.importorskip("duckdb")
+        pytest.importorskip("duckdb_engine")
+
+        db_file = tmp_path / "analytics.duckdb"
+        setup_con = duckdb.connect(str(db_file))
+        setup_con.execute(
+            "CREATE TABLE metrics (id INTEGER, metric VARCHAR, comment VARCHAR, val DOUBLE)"
+        )
+        setup_con.execute(
+            "INSERT INTO metrics VALUES (1, 'latency_ms', 'p95 steady', 12.5), (2, 'qps', 'peak load', 420.0)"
+        )
+        setup_con.close()
+        orig_hash = hashlib.sha256(db_file.read_bytes()).hexdigest()
+
+        db_url = f"duckdb:///{db_file}"
+        schema = introspect_db(db_url)
+        assert "metrics" in schema["tables"]
+        col_names = [c["name"] for c in schema["tables"]["metrics"]["columns"]]
+        assert col_names == ["id", "metric", "comment", "val"]
+
+        rows = execute_sql_query(
+            db_url,
+            "SELECT id, comment, val FROM metrics ORDER BY id",
+        )
+        assert rows == [
+            {"id": 1, "comment": "p95 steady", "val": 12.5},
+            {"id": 2, "comment": "peak load", "val": 420.0},
+        ]
+
+        connector = DuckDBConnector()
+        assert connector.get_engine_args(db_url, {})["connect_args"]["read_only"] is True
+
+        eng = UnifiedDatabaseConnector().create_engine(db_url)
+        try:
+            with eng.connect() as conn:
+                mode = conn.execute(text("SELECT current_setting('access_mode')")).scalar()
+                assert str(mode).lower() == "read_only"
+
+                for bad_sql in (
+                    "INSERT INTO metrics VALUES (3, 'err', 'bad', 1.0)",
+                    "UPDATE metrics SET val = 0 WHERE id = 1",
+                    "DELETE FROM metrics WHERE id = 1",
+                    "CREATE TABLE rogue (x INT)",
+                    "DROP TABLE metrics",
+                    "ALTER TABLE metrics ADD COLUMN extra INT",
+                    "COMMENT ON TABLE metrics IS 'hack'",
+                ):
+                    with pytest.raises(ReadOnlyEnforcementError):
+                        conn.execute(text(bad_sql))
+
+            raw = eng.raw_connection()
+            try:
+                cur = raw.cursor()
+                with pytest.raises(Exception) as exc_info:
+                    cur.execute("INSERT INTO metrics VALUES (99, 'raw', 'bypass', 0.0)")
+                assert "read-only" in str(exc_info.value).lower()
+            finally:
+                raw.close()
+        finally:
+            eng.dispose()
+
+        assert hashlib.sha256(db_file.read_bytes()).hexdigest() == orig_hash
+
+    def test_show_create_table_allowed_while_show_create_procedure_blocked(self):
+        ok_tbl, reason_tbl = is_statement_allowed_under_readonly("SHOW CREATE TABLE `items`")
+        assert ok_tbl is True, reason_tbl
+        ok_view, reason_view = is_statement_allowed_under_readonly("SHOW CREATE VIEW `v_items`")
+        assert ok_view is True, reason_view
+
+        bad_proc, _ = is_statement_allowed_under_readonly("SHOW CREATE PROCEDURE sp_hack")
+        assert bad_proc is False
+        bad_multi, _ = is_statement_allowed_under_readonly("SHOW CREATE TABLE items; DROP TABLE items")
+        assert bad_multi is False
+
+    def test_postgresql_psycopg_engine_wiring_attaches_readonly(self):
+        pytest.importorskip("psycopg")
+        pg_url = "postgresql+psycopg://ro:pw@127.0.0.1:5432/analytics"
+        args = PostgreSQLConnector().get_engine_args(pg_url, {})
+        assert "-c default_transaction_read_only=on" in args.get("connect_args", {}).get("options", "")
+        eng = UnifiedDatabaseConnector().create_engine(pg_url)
+        try:
+            assert getattr(eng, "_readonly_enforced", False) is True
+        finally:
+            eng.dispose()

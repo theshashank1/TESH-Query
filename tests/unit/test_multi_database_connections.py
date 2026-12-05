@@ -777,66 +777,6 @@ class TestMultiDatabaseCLICommands:
         finally:
             connection_manager.clear_all()
 
-    def test_chat_repl_dbs_use_and_cross_commands(self, tmp_path, monkeypatch):
-        from unittest.mock import MagicMock, patch
-        from typer.testing import CliRunner
-        from teshq.cli.chat import app as chat_app
-        from teshq.core.connection import connection_manager
-        from teshq.core.models import QueryPlan, SQLQuery
-
-        connection_manager.clear_all()
-        self._isolate_teshq_store(tmp_path, monkeypatch)
-
-        u1 = self._create_sqlite_db(
-            tmp_path / "c1.sqlite",
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);",
-            ["INSERT INTO users VALUES (1, 'Alice');"],
-        )
-        u2 = self._create_sqlite_db(
-            tmp_path / "c2.sqlite",
-            "CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL);",
-            ["INSERT INTO orders VALUES (1, 99.5);"],
-        )
-
-        try:
-            connection_manager.add_connection("users_db", u1, is_default=True)
-            connection_manager.add_connection("orders_db", u2)
-
-            def _fake_client(_self, _dialect, url):
-                m = MagicMock()
-                if "c1.sqlite" in url:
-                    m.generate_plan.return_value = QueryPlan(
-                        tables=["users"], filters=[], aggregations=[], joins_needed=[]
-                    )
-                    m.generate_sql.return_value = SQLQuery(query="SELECT id, name FROM users", parameters={})
-                else:
-                    m.generate_plan.return_value = QueryPlan(
-                        tables=["orders"], filters=[], aggregations=[], joins_needed=[]
-                    )
-                    m.generate_sql.return_value = SQLQuery(query="SELECT id, total FROM orders", parameters={})
-                return m
-
-            with (
-                patch("teshq.cli.chat.clear_terminal_screen"),
-                patch("teshq.cli.chat.clear_command_history"),
-                patch(
-                    "teshq.core.engine.TeshEngine._get_llm_client_for_connection",
-                    side_effect=_fake_client,
-                    autospec=True,
-                ),
-            ):
-                script = "/dbs\n/use orders_db\n/tables\n/cross users_db,orders_db :: summary\n/exit\n"
-                res = CliRunner().invoke(chat_app, ["--local", "-c", "users_db"], input=script)
-            assert res.exit_code == 0
-            assert "users_db" in res.stdout
-            assert "orders_db" in res.stdout
-            assert "Switched active database to orders_db" in res.stdout
-            assert "users_db_name" in res.stdout
-            assert "orders_db_total" in res.stdout
-            assert "99.5" in res.stdout
-        finally:
-            connection_manager.clear_all()
-
     def test_health_and_bench_cli_multi_connection_support(self, tmp_path, monkeypatch):
         from unittest.mock import MagicMock, patch
         from typer.testing import CliRunner

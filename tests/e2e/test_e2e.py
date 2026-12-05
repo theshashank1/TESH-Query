@@ -40,11 +40,11 @@ def test_cli_root_help():
 @pytest.mark.parametrize(
     "subcommand",
     [
+        "ui",
         "query",
         "config",
         "db",
         "analytics",
-        "chat",
         "bench",
         "model",
     ],
@@ -54,3 +54,11 @@ def test_subcommand_help_screens(subcommand):
     result = runner.invoke(app, [subcommand, "--help"])
     assert result.exit_code == 0
     assert "usage:" in result.output.lower() or subcommand in result.output.lower()
+
+
+def test_removed_redundant_interactive_aliases_unavailable():
+    """Verify redundant studio/chat/repl aliases are no longer registered."""
+    help_out = runner.invoke(app, ["--help"]).output.lower()
+    for removed in ("studio", "chat", "repl"):
+        assert f"\n│ {removed}" not in help_out
+        assert runner.invoke(app, [removed, "--help"]).exit_code != 0

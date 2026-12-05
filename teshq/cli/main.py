@@ -1,3 +1,5 @@
+from importlib import import_module
+from importlib.util import find_spec
 import os
 import sys
 import warnings
@@ -18,55 +20,116 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-from typing import Optional  # noqa: E402
+from typing import Any, Dict, Optional, Tuple  # noqa: E402
 
+import click  # noqa: E402
 import typer  # noqa: E402
-from sqlalchemy.exc import SQLAlchemyError  # noqa: E402
+from typer.core import TyperGroup  # noqa: E402
 
-from teshq.cli import analytics, config, db, query, local, bench, model, chat, tui  # noqa: E402
-from teshq.utils.logging import configure_global_logger  # noqa: E402
+_LAZY_SUBCOMMANDS: Dict[str, Tuple[str, str, str, bool]] = {
+    "ui": ("teshq.cli.tui", "app", "Launch interactive Terminal Studio GUI.", False),
+    "db": ("teshq.cli.db", "app", "Manage database connections and schema introspection.", False),
+    "config": ("teshq.cli.config", "app", "Configure database, AI models, and exports.", False),
+    "query": ("teshq.cli.query", "app", "Run a natural language query against your database.", False),
+    "local": ("teshq.cli.local", "app", "Manage local GGUF models, hardware acceleration, and offline inference.", False),
+    "bench": ("teshq.cli.bench", "app", "Run text-to-SQL benchmarks against backends.", False),
+    "model": ("teshq.cli.model", "app", "Manage local GGUF models and downloads.", False),
+    "analytics": ("teshq.cli.analytics", "app", "View token usage and cost analytics.", False),
+    "health": ("teshq.cli.health", "app", "Check system health and connectivity.", True),
+    "subscribe": ("teshq.cli.subscribe", "app", "Subscribe to TESH-Query updates.", True),
+    "unsubscribe": ("teshq.cli.unsubscribe", "app", "Unsubscribe from TESH-Query updates.", True),
+    "telemetry": ("teshq.cli.telemetry", "app", "Manage anonymous usage telemetry.", True),
+    "introspect": (
+        "teshq.cli.db",
+        "introspect",
+        "Perform database schema introspection (alias for `db introspect`)",
+        False,
+    ),
+}
 
-try:
-    from teshq.cli import health
-    _HEALTH_AVAILABLE = True
-except ImportError:
-    _HEALTH_AVAILABLE = False
 
-try:
-    from teshq.cli import subscribe
-    _SUBSCRIBE_AVAILABLE = True
-except ImportError:
-    _SUBSCRIBE_AVAILABLE = False
+class _LazyTyperGroup(TyperGroup):
+    """Typer/Click Group that imports heavy CLI subcommands on demand."""
 
-try:
-    from teshq.cli import unsubscribe
-    _UNSUBSCRIBE_AVAILABLE = True
-except ImportError:
-    _UNSUBSCRIBE_AVAILABLE = False
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._resolved_cache: Dict[str, click.Command] = {}
+        self._help_stubs: Dict[str, click.Command] = {}
+        self._rendering_help = False
 
-try:
-    from teshq.cli import telemetry as telemetry_cmd
-    _TELEMETRY_CMD_AVAILABLE = True
-except ImportError:
-    _TELEMETRY_CMD_AVAILABLE = False
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        """Return available top-level commands in display order without eager imports."""
+        names = list(super().list_commands(ctx))
+        for name, (mod_name, _, _, optional) in _LAZY_SUBCOMMANDS.items():
+            if name in names:
+                continue
+            if optional and find_spec(mod_name) is None:
+                continue
+            names.append(name)
+        return sorted(names)
 
-from teshq.cli.ui import handle_error  # noqa: E402
-from teshq.cli.ui import info as ui_info  # noqa: E402
-from teshq.cli.db import introspect as introspect_cmd  # noqa: E402
+    def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Render top-level --help using lightweight stubs so help is instant."""
+        self._rendering_help = True
+        try:
+            super().format_help(ctx, formatter)
+        finally:
+            self._rendering_help = False
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> Optional[click.Command]:
+        """Resolve a command immediately for --help stubs, or import target module on invocation."""
+        existing = super().get_command(ctx, cmd_name)
+        if existing is not None:
+            return existing
+        entry = _LAZY_SUBCOMMANDS.get(cmd_name)
+        if entry is None:
+            return None
+        mod_name, attr_name, help_text, optional = entry
+        if self._rendering_help:
+            stub = self._help_stubs.get(cmd_name)
+            if stub is None:
+                stub = click.Command(name=cmd_name, help=help_text)
+                self._help_stubs[cmd_name] = stub
+            return stub
+        return self._load_lazy_command(cmd_name, mod_name, attr_name, help_text, optional)
+
+    def _load_lazy_command(
+        self, cmd_name: str, mod_name: str, attr_name: str, help_text: str, optional: bool
+    ) -> Optional[click.Command]:
+        """Import and convert a sub-typer or callable command once, then cache it."""
+        cached = self._resolved_cache.get(cmd_name)
+        if cached is not None:
+            return cached
+        try:
+            mod = import_module(mod_name)
+        except ImportError:
+            if optional:
+                return None
+            raise
+        target = getattr(mod, attr_name)
+        if isinstance(target, typer.Typer):
+            cmd = typer.main.get_command(target)
+        else:
+            wrapper = typer.Typer()
+            wrapper.command(name=cmd_name, help=help_text)(target)
+            cmd = typer.main.get_command(wrapper)
+        cmd.name = cmd_name
+        self._resolved_cache[cmd_name] = cmd
+        return cmd
+
 
 app = typer.Typer(
     name="teshq",
+    cls=_LazyTyperGroup,
     help=(
         "TESH-Query: Autonomous Natural Language SQL Exploration Engine.\n\n"
         "Quick start:\n\n"
         "  1. teshq ui                   # launch interactive Terminal Studio GUI\n\n"
-        "  2. teshq chat                 # launch interactive natural language terminal\n\n"
-        "  3. teshq query \"your question\" # run single natural language query\n\n"
-        "  4. teshq db explore           # view database schema in a visual tree\n\n"
-        "  5. teshq config --wizard      # configure database & AI in 30 seconds\n\n"
+        "  2. teshq query \"your question\" # run single natural language query\n\n"
+        "  3. teshq db explore           # view database schema in a visual tree\n\n"
+        "  4. teshq config --wizard      # configure database & AI in 30 seconds\n\n"
         "Tips:\n\n"
-        "  • Run bare 'teshq' in a terminal to open the interactive Studio GUI.\n\n"
-        "  • Use 'teshq chat' for conversational follow-ups and slash commands.\n\n"
+        "  • Run bare 'teshq' (or 'teshq ui') in a terminal to open the interactive Studio GUI.\n\n"
         "  • Set NO_COLOR=1 to disable coloured output (CI / piped output).\n\n"
         "  • Use --verbose to write detailed logs to ~/.teshq/logs/ for debugging.\n"
     ),
@@ -93,6 +156,8 @@ def _callback(
     ),
 ):
     """TESH-Query CLI — autonomous natural language to SQL."""
+    from teshq.utils.logging import configure_global_logger
+
     configure_global_logger(enable_cli_output=verbose)
 
     if version:
@@ -116,11 +181,13 @@ def _callback(
     if ctx.invoked_subcommand is None:
         is_live_tty = sys.stdin.isatty() and sys.stdout.isatty()
         if is_live_tty and not no_ui and not os.environ.get("TESHQ_NO_TUI"):
-            tui.TerminalStudio().run()
+            from teshq.cli.tui import TerminalStudio
+
+            TerminalStudio().run()
             raise typer.Exit()
 
         from teshq.cli.ui.banner import print_hero_banner, print_hud
-        from teshq.cli.chat import _get_env_summary
+        from teshq.cli.ui.env import _get_env_summary
         from teshq.cli.ui.theme import console, Colors, Icons
 
         print_hero_banner()
@@ -132,7 +199,6 @@ def _callback(
         # Clean command list — no panels, no borders
         commands = [
             ("teshq ui",                "Interactive Terminal Studio GUI"),
-            ("teshq chat",              "Interactive conversational terminal"),
             ('teshq query "..."',       "Single natural language query"),
             ("teshq db explore",        "Explore database schema"),
             ("teshq config --wizard",   "Guided DB & AI setup wizard"),
@@ -160,34 +226,29 @@ def _callback(
         raise typer.Exit()
 
 
-# Register sub-typers
-app.add_typer(tui.app, name="ui", help="Launch interactive Terminal Studio GUI.")
-app.add_typer(tui.app, name="studio", help="Alias for 'teshq ui'.")
-app.add_typer(chat.app, name="chat", help="Launch interactive multi-turn SQL chat session.")
-app.add_typer(chat.app, name="repl", help="Alias for 'teshq chat'.")
-app.add_typer(db.app, name="db", help="Manage database connections and schema introspection.")
-app.add_typer(config.app, name="config", help="Configure database, AI models, and exports.")
-app.add_typer(query.app)  # already named "query" internally
-app.add_typer(local.app, name="local")
-app.add_typer(bench.app, name="bench", help="Run text-to-SQL benchmarks against backends.")
-app.add_typer(model.app, name="model", help="Manage local GGUF models and downloads.")
+def __getattr__(name: str) -> Any:
+    """Lazily expose CLI submodules if accessed as attributes on teshq.cli.main."""
+    if name in {
+        "analytics", "bench", "config", "db", "health",
+        "local", "model", "query", "subscribe", "telemetry", "tui", "unsubscribe",
+    }:
+        mod = import_module(f"teshq.cli.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-app.add_typer(analytics.app, name="analytics", help="View token usage and cost analytics.")
-if _HEALTH_AVAILABLE:
-    app.add_typer(health.app, name="health", help="Check system health and connectivity.")
-if _SUBSCRIBE_AVAILABLE:
-    app.add_typer(subscribe.app, name="subscribe", help="Subscribe to TESH-Query updates.")
-if _UNSUBSCRIBE_AVAILABLE:
-    app.add_typer(unsubscribe.app, name="unsubscribe", help="Unsubscribe from TESH-Query updates.")
-if _TELEMETRY_CMD_AVAILABLE:
-    app.add_typer(telemetry_cmd.app, name="telemetry", help="Manage anonymous usage telemetry.")
 
-# Register top-level aliases
-app.command(name="introspect", help="Perform database schema introspection (alias for `db introspect`)")(introspect_cmd)
+def _is_sqlalchemy_error(exc: BaseException) -> bool:
+    """Check whether *exc* is a SQLAlchemyError without importing SQLAlchemy eagerly."""
+    sa_exc = sys.modules.get("sqlalchemy.exc")
+    err_cls = getattr(sa_exc, "SQLAlchemyError", None) if sa_exc is not None else None
+    return err_cls is not None and isinstance(exc, err_cls)
 
 
 def main():
     """Main entry point with consistent error handling."""
+    from teshq.cli.ui import handle_error, info as ui_info
+
     try:
         app()
     except KeyboardInterrupt:
@@ -199,13 +260,6 @@ def main():
     except (ImportError, ModuleNotFoundError) as e:
         handle_error(e, "Missing dependency", suggest_action="Run: pip install teshq[all]")
         sys.exit(1)
-    except SQLAlchemyError as e:
-        handle_error(
-            e,
-            "Database error",
-            suggest_action="Check your connection with: teshq config",
-        )
-        sys.exit(1)
     except FileNotFoundError as e:
         handle_error(e, "File not found", suggest_action="Ensure all required files exist.")
         sys.exit(1)
@@ -216,12 +270,19 @@ def main():
         handle_error(e, "Network error", suggest_action="Check internet connection and API credentials.")
         sys.exit(1)
     except Exception as e:
-        handle_error(
-            e,
-            "Unexpected error",
-            show_traceback=True,
-            suggest_action="Please report this at: https://github.com/theshashank1/TESH-Query/issues",
-        )
+        if _is_sqlalchemy_error(e):
+            handle_error(
+                e,
+                "Database error",
+                suggest_action="Check your connection with: teshq config",
+            )
+        else:
+            handle_error(
+                e,
+                "Unexpected error",
+                show_traceback=True,
+                suggest_action="Please report this at: https://github.com/theshashank1/TESH-Query/issues",
+            )
         sys.exit(1)
 
 

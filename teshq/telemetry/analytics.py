@@ -83,7 +83,9 @@ def get_summary() -> Dict[str, Any]:
             c_tokens = e.get("completion_tokens", 0)
             cost = TokenPricingCalculator.calculate_cost(provider, model, p_tokens, c_tokens)
             total_cost += cost if cost is not None else 0.0
-    except Exception:
+    except Exception as exc:
+        from teshq.utils.logging import logger
+        logger.debug("Failed to calculate token pricing cost", error=str(exc))
         total_cost = 0.0
 
     # Command breakdown

@@ -6,14 +6,21 @@ and structured file output.
 """
 
 import logging
+from logging.handlers import RotatingFileHandler
+import os
 import sys
+import threading
 
-from collections import defaultdict
-from contextlib import contextmanager
+from collections import defaultdict, deque
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, Optional
 
 from rich.console import Console
+
+_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB per rotated log file
+_LOG_BACKUP_COUNT = 3
+_MAX_METRIC_POINTS = 10_000
 
 
 class TeshqLogger:
@@ -23,6 +30,7 @@ class TeshqLogger:
         self.logger = logging.getLogger(name)
         self.console = Console()
         self.enable_cli_output = enable_cli_output
+        self._lock = threading.RLock()
         self.log_file_path = log_file_path or self._get_default_log_path()
         self._setup_logger()
 
@@ -34,27 +42,39 @@ class TeshqLogger:
 
     def _setup_logger(self):
         """Configure the logger with appropriate handlers and formatters."""
-        if self.logger.handlers:
-            # Clear existing handlers to avoid duplicates
-            self.logger.handlers.clear()
+        with self._lock:
+            if self.logger.handlers:
+                # Close and clear existing handlers to avoid fd leaks or duplicates
+                for handler in self.logger.handlers:
+                    with suppress(Exception):
+                        handler.close()
+                self.logger.handlers.clear()
 
-        # Always set up file handler for logging to file
-        self._setup_file_handler()
+            # Always set up rotating file handler for logging to file
+            self._setup_file_handler()
 
-        # Set up console handler only if CLI output is enabled
-        if self.enable_cli_output:
-            self._setup_console_handler()
+            # Set up console handler only if CLI output is enabled
+            if self.enable_cli_output:
+                self._setup_console_handler()
 
-        self.logger.setLevel(logging.INFO)
+            self.logger.setLevel(logging.INFO)
 
     def _setup_file_handler(self):
-        """Set up file handler for logging to file."""
+        """Set up size-bounded rotating file handler with 0o600 permissions."""
         try:
             # Ensure log directory exists
             log_path = Path(self.log_file_path)
             log_path.parent.mkdir(parents=True, exist_ok=True)
 
-            file_handler = logging.FileHandler(self.log_file_path, mode="a", encoding="utf-8")
+            file_handler = RotatingFileHandler(
+                self.log_file_path,
+                mode="a",
+                maxBytes=_LOG_MAX_BYTES,
+                backupCount=_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            with suppress(OSError):
+                os.chmod(self.log_file_path, 0o600)
             formatter = logging.Formatter(
                 "%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
             )
@@ -133,44 +153,57 @@ def configure_global_logger(enable_cli_output: bool = False, log_file_path: Opti
 # ---------------------------------------------------------------------------
 
 class MetricsCollector:
-    """Simple in-process metrics aggregator for counters and data points."""
+    """Thread-safe, memory-bounded in-process metrics aggregator."""
 
-    def __init__(self):
+    def __init__(self, max_points_per_metric: int = _MAX_METRIC_POINTS):
+        self._lock = threading.RLock()
+        self._max_points = max(1, max_points_per_metric)
         self._counters: Dict[str, int] = defaultdict(int)
-        self._points: Dict[str, List[float]] = defaultdict(list)
+        self._points: Dict[str, Deque[float]] = {}
 
     def increment_counter(self, name: str, amount: int = 1, tags: Optional[Dict[str, Any]] = None):
         """Increment a named counter. ``tags`` are accepted for API compatibility."""
-        self._counters[name] += amount
+        del tags
+        with self._lock:
+            self._counters[name] += amount
 
     def add_point(self, name: str, value: float, tags: Optional[Dict[str, Any]] = None):
         """Record a data point for a metric. ``tags`` are accepted for API compatibility."""
-        self._points[name].append(value)
+        del tags
+        with self._lock:
+            buf = self._points.get(name)
+            if buf is None:
+                buf = deque(maxlen=self._max_points)
+                self._points[name] = buf
+            buf.append(value)
 
     def set_gauge(self, name: str, value: float, tags: Optional[Dict[str, Any]] = None):
         """Set a gauge value. Delegates to add_point for consistent storage."""
-        self._points[name].append(value)
+        self.add_point(name, value, tags=tags)
 
     def get_summary(self) -> Dict[str, Any]:
         """Return a summary dict of all recorded metrics."""
-        summary: Dict[str, Any] = {}
-        for name, pts in self._points.items():
-            if pts:
-                summary[name] = {
-                    "count": len(pts),
-                    "total": sum(pts),
-                    "avg": sum(pts) / len(pts),
-                    "min": min(pts),
-                    "max": max(pts),
-                }
-        for name, count in self._counters.items():
-            summary.setdefault(name, {})["counter"] = count
-        return summary
+        with self._lock:
+            summary: Dict[str, Any] = {}
+            for name, pts in self._points.items():
+                if pts:
+                    total = sum(pts)
+                    summary[name] = {
+                        "count": len(pts),
+                        "total": total,
+                        "avg": total / len(pts),
+                        "min": min(pts),
+                        "max": max(pts),
+                    }
+            for name, count in self._counters.items():
+                summary.setdefault(name, {})["counter"] = count
+            return summary
 
     def reset(self):
         """Clear all collected metrics."""
-        self._counters.clear()
-        self._points.clear()
+        with self._lock:
+            self._counters.clear()
+            self._points.clear()
 
 
 # Global metrics instance

@@ -10,7 +10,7 @@
 [![CI/CD](https://github.com/theshashank1/TESH-Query/actions/workflows/deploy_teshq.yaml/badge.svg)](https://github.com/theshashank1/TESH-Query/actions/workflows/deploy_teshq.yaml)
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
-[Quick Start](#quick-start) • [Interactive Terminal](#interactive-terminal-teshq-chat) • [Documentation Hub](docs/README.md) • [Universal Dialects](docs/04_database_dialects.md) • [CLI Reference](#cli-reference) • [Python SDK](#python-sdk) • [Architecture](#the-harness-architecture)
+[Quick Start](#quick-start) • [Interactive Studio](#interactive-studio-teshq-ui) • [Documentation Hub](docs/README.md) • [Universal Dialects](docs/04_database_dialects.md) • [CLI Reference](#cli-reference) • [Python SDK](#python-sdk) • [Architecture](#the-harness-architecture)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 **TESH-Query (TESHQ)** is a production-grade text-to-SQL compiler and execution harness. It translates plain English into dialect-accurate, injection-safe SQL across 11+ databases, validates queries via an AST firewall, and self-heals syntax errors in an automated closed loop.
 
-Whether through the **interactive terminal (`teshq chat`)**, **scriptable CLI**, or **zero-copy Python SDK (Polars / PyArrow / Pandas)**, TESH-Query mediates the entire lifecycle between LLMs and production databases.
+Whether through the **interactive Studio (`teshq ui`)**, **scriptable CLI**, or **zero-copy Python SDK (Polars / PyArrow / Pandas)**, TESH-Query mediates the entire lifecycle between LLMs and production databases.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -38,7 +38,7 @@ Whether through the **interactive terminal (`teshq chat`)**, **scriptable CLI**,
 
 ## Key Features
 
-- **Precision Interactive Terminal (`teshq chat`)** — Ambient status HUD, 6-stage cognitive progress tracker, and slash commands (`/tables`, `/copy`, `/model`, `/export`, `/explain`). [Read CLI Guide →](docs/07_cli_reference.md)
+- **Interactive Terminal Studio (`teshq ui`)** — Full interactive terminal UI with live HUD, schema browser, connection manager, and Command Hub. [Read CLI Guide →](docs/07_cli_reference.md)
 - **100% Offline & Air-Gapped Mode** — Run locally with GGUF models via `llama.cpp` and hardware acceleration (CUDA, Metal, CPU). Enforces **GBNF context-free grammar** to physically constrain LLM tokens to valid SQL. [Read Offline Guide →](docs/09_offline_local_inference.md)
 - **AST Security Firewall** — Parses the Abstract Syntax Tree before execution. Hard-blocks destructive operations (`DROP`, `TRUNCATE`, `ALTER`, `CREATE`, `REPLACE`, and unconstrained `DELETE`/`UPDATE`). [Read Security Guide →](docs/06_security_firewall.md)
 - **TF-IDF Schema Vector Pruner** — Uses in-memory TF-IDF cosine similarity to index and extract only the 3–5 relevant tables from 100+ table databases, preventing context window overflow and slashing token costs. [Read Architecture Guide →](docs/03_architecture.md)
@@ -61,7 +61,7 @@ TESH-Query includes comprehensive, production-grade documentation organized in [
 | **Universal Dialects** | All SQLAlchemy databases, compound URLs, views, and pooling | [docs/04_database_dialects.md](docs/04_database_dialects.md) |
 | **Multi-DB Federation** | Named connections, thread pools, and vectorized DataFrame joins | [docs/05_multi_database_federation.md](docs/05_multi_database_federation.md) |
 | **AST Security Firewall** | Token AST parsing, read-only guarantees, and parameter binding | [docs/06_security_firewall.md](docs/06_security_firewall.md) |
-| **CLI Reference** | `teshq chat` REPL, HUD, slash commands, and query flags | [docs/07_cli_reference.md](docs/07_cli_reference.md) |
+| **CLI Reference** | `teshq ui` Studio, HUD, query flags, and db commands | [docs/07_cli_reference.md](docs/07_cli_reference.md) |
 | **Python SDK** | Zero-copy Polars, Arrow, multi-turn sessions, and BYOE engines | [docs/08_python_sdk.md](docs/08_python_sdk.md) |
 | **Offline Mode (Local GGUF)** | Zero-network inference, GBNF grammars, and model manager | [docs/09_offline_local_inference.md](docs/09_offline_local_inference.md) |
 | **Configuration & Secrets** | Layered resolution priority chain, credential masking, and .env | [docs/10_configuration_and_secrets.md](docs/10_configuration_and_secrets.md) |
@@ -167,10 +167,10 @@ teshq db introspect
 
 ### 4. Query Your Data
 
-Launch the interactive terminal:
+Launch the interactive Studio UI:
 
 ```bash
-teshq chat
+teshq ui
 ```
 
 Or run a single query directly:
@@ -181,12 +181,12 @@ teshq query "Show monthly revenue by product category for Q3"
 
 ---
 
-## Interactive Terminal (`teshq chat`)
+## Interactive Studio (`teshq ui`)
 
-`teshq chat` (alias: `teshq repl`) provides a dedicated conversational REPL designed for iterative data exploration.
+`teshq ui` provides an interactive Terminal Studio GUI designed for iterative data exploration.
 
 ```bash
-teshq chat
+teshq ui
 ```
 
 ### In-Session Slash Commands

@@ -1,6 +1,7 @@
 """Unit tests for the Google Material + Apple HIG Terminal Studio GUI & UX enhancements."""
 
 from io import StringIO
+import os
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,7 +31,7 @@ class TestTerminalStudioScreensAndResponsiveness:
         for width in (120, 80):
             monkeypatch.setattr(
                 "teshq.cli.tui.shutil.get_terminal_size",
-                lambda fallback=(100, 32), w=width: SimpleNamespace(columns=w, lines=32),
+                lambda fallback=(100, 32), w=width: os.terminal_size((w, 32)),
             )
             for view in ("ask", "databases", "schema", "setup", "insights", "hub"):
                 state = StudioState(active_view=view)
@@ -123,7 +124,7 @@ class TestTerminalStudioNavigationAndActions:
 
 
 class TestCLISubcommandAndFallbackIntegration:
-    """Verify `teshq ui`, `teshq studio`, `--no-ui`, and Chat `/preview` wiring."""
+    """Verify `teshq ui`, `--no-ui`, removed redundant aliases, and Studio integrations."""
 
     def test_cli_ui_help_and_no_ui_summary(self):
         runner = CliRunner()
@@ -132,37 +133,15 @@ class TestCLISubcommandAndFallbackIntegration:
         assert res_ui.exit_code == 0
         assert "studio" in res_ui.stdout.lower()
 
-        res_studio = runner.invoke(root_app, ["studio", "--help"])
-        assert res_studio.exit_code == 0
+        # Redundant aliases / duplicate commands must be removed cleanly
+        for removed in ("studio", "chat", "repl"):
+            res_removed = runner.invoke(root_app, [removed, "--help"])
+            assert res_removed.exit_code != 0
 
         res_no_ui = runner.invoke(root_app, ["--no-ui"])
         assert res_no_ui.exit_code == 0
         assert "teshq ui" in res_no_ui.stdout.lower()
-
-    def test_chat_slash_preview_renders_rows(self, tmp_path, capsys):
-        from teshq.cli.chat import _ReplState, _cmd_preview
-
-        db = tmp_path / "chat_preview.sqlite"
-        con = sqlite3.connect(str(db))
-        con.execute("CREATE TABLE orders (id INT PRIMARY KEY, total REAL)")
-        con.execute("INSERT INTO orders VALUES (7, 42.5)")
-        con.commit()
-        con.close()
-
-        state = _ReplState(
-            connection=None,
-            target_db_url=f"sqlite:///{db}",
-            provider_override=None,
-            db_status="Connected",
-            db_type="SQLite",
-            db_name="chat_preview",
-            llm_name="Gemini",
-            table_count=1,
-        )
-        _cmd_preview(["/preview", "orders"], state)
-        out = capsys.readouterr().out
-        assert "42.5" in out
-        assert "Preview: orders" in out
+        assert "teshq chat" not in res_no_ui.stdout.lower()
 
     def test_studio_benchmark_runner_updates_summary(self, tmp_path):
         from teshq.core.benchmark import BenchmarkItem, BenchmarkResult

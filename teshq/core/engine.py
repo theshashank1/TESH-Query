@@ -222,6 +222,24 @@ class TeshEngine:
         """Unload local runtime on process shutdown."""
         if self._local_runtime:
             self._local_runtime.unload()
+            self._local_runtime = None
+
+    def close(self) -> None:
+        """Release cached LLM clients, schema graphs, retrievers, and local runtime."""
+        self._cleanup_local_runtime()
+        self._local_clients.clear()
+        self._sql_gens.clear()
+        self._schema_graphs.clear()
+        self._retrievers.clear()
+
+    def __enter__(self) -> "TeshEngine":
+        """Enter context manager for deterministic lifecycle cleanup."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        """Clean up runtime resources when leaving context manager."""
+        self.close()
+        return False
 
     # ------------------------------------------------------------------
     # Lazy initialisation helpers

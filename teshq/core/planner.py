@@ -11,9 +11,6 @@ import re
 import time
 from typing import Any, Optional
 
-from langchain_core.prompts import ChatPromptTemplate
-
-
 from teshq.core.models import QueryPlan
 from teshq.core.retry import retry_with_backoff, API_RETRY_CONFIG
 from teshq.utils.logging import logger
@@ -65,6 +62,8 @@ class QueryPlanner:
     """
 
     def __init__(self, llm: Any, provider: str = "google") -> None:
+        from langchain_core.prompts import ChatPromptTemplate
+
         self._llm = llm
         self._provider = provider.lower().strip()
         self._prompt = ChatPromptTemplate.from_messages(

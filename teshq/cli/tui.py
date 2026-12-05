@@ -163,7 +163,7 @@ def _pause_return() -> None:
 
 def _resolve_studio_env(state: StudioState) -> Tuple[str, str, str, int, List[str]]:
     """Gather lightweight environment status & cached table names cleanly."""
-    from teshq.cli.chat import _get_env_summary
+    from teshq.cli.ui.env import _get_env_summary
     from teshq.config.loader import get_database_url
     from teshq.core.connection import connection_manager, resolve_effective_database_url
     from teshq.core.schema_graph import SchemaGraph
@@ -584,7 +584,6 @@ def _hub_actions() -> List[Tuple[str, str, str]]:
     return [
         ("ask_query", "Ask Natural Language Question", "Generate SQL and query active database"),
         ("cross_query", "Cross-Database Federated Query", "Query & join across multiple named connections"),
-        ("open_chat", "Launch Interactive Chat REPL", "Multi-turn conversational SQL session"),
         ("add_db", "Add Named Database Connection", "Connect SQLite, PostgreSQL, MySQL, DuckDB, etc."),
         ("test_dbs", "Test All Database Connections", "Run live health connectivity across connections"),
         ("introspect_db", "Introspect Active Database Schema", "Extract tables, keys, and relationships"),
@@ -631,7 +630,7 @@ def _render_hub_view(state: StudioState) -> Panel:
 
 
 _VIEW_HINTS: Dict[str, str] = {
-    "ask": "[e] Ask Question  [x] Cross-DB  [c] Chat  [d] Dry-Run  [l] Route  [s] Export  [y] Copy  [r] Rerun",
+    "ask": "[e] Ask Question  [x] Cross-DB  [d] Dry-Run  [l] Route  [s] Export  [y] Copy  [r] Rerun",
     "databases": "[↑/↓] Select  [a] Add DB  [u] Use  [f] Set Default  [t] Test All  [i] Introspect  [D] Remove",
     "schema": "[↑/↓] Table  [f] Filter  [p] Preview Rows  [i] Introspect  [e] Query Table",
     "setup": "[w] Setup Wizard  [b] Config DB  [m] Config AI  [h] Health Doctor  [o] Local Info  [g] Models",
@@ -804,7 +803,7 @@ class TerminalStudio:
         if not self.state.last_sql:
             self.state.set_toast("No generated SQL to copy yet.", "warn")
             return
-        from teshq.cli.chat import copy_to_clipboard
+        from teshq.cli.ui.env import copy_to_clipboard
 
         if copy_to_clipboard(self.state.last_sql):
             self.state.set_toast("SQL copied to clipboard.", "ok")
@@ -977,7 +976,6 @@ class TerminalStudio:
         handlers: Dict[str, Callable[[], None]] = {
             "ask_query": self._run_ask_question,
             "cross_query": self._run_cross_query,
-            "open_chat": self._launch_chat_repl,
             "add_db": self._add_connection_flow,
             "test_dbs": self._test_all_connections,
             "introspect_db": self._introspect_active,
@@ -991,18 +989,6 @@ class TerminalStudio:
         fn = handlers.get(action_id)
         if fn:
             fn()
-
-    def _launch_chat_repl(self) -> None:
-        """Launch full multi-turn Chat REPL and return smoothly to Studio."""
-        from teshq.cli.chat import interactive_chat
-
-        interactive_chat(
-            typer.Context,  # type: ignore[arg-type]
-            connection=self.state.active_connection,
-            local=(self.state.route_mode == "local"),
-            cloud=(self.state.route_mode == "cloud"),
-        )
-        self.state.set_toast("Returned from Chat REPL.", "info")
 
     def _test_all_connections(self) -> None:
         """Run connectivity checks across named connections."""
@@ -1044,9 +1030,6 @@ class TerminalStudio:
             return True
         if key == "x":
             self._run_cross_query()
-            return True
-        if key == "c":
-            self._launch_chat_repl()
             return True
         if key == "d":
             self.state.dry_run = not self.state.dry_run

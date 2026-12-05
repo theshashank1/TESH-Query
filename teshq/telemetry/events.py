@@ -11,11 +11,16 @@ All events are written to a single file: ~/.teshq/metrics/usage_metrics.jsonl
 
 from __future__ import annotations
 
+from contextlib import suppress
 import datetime
 import json
+import os
 from pathlib import Path
+import threading
 
 from typing import Any, Optional
+
+_METRICS_WRITE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -70,10 +75,7 @@ def set_telemetry_enabled(enabled: bool) -> None:
 
 def _is_opted_out() -> bool:
     """Return True if the user has disabled telemetry."""
-    import os
     if not is_telemetry_enabled():
-        return True
-    if os.getenv("TESHQ_NO_TELEMETRY", "").lower() in ("1", "true", "yes"):
         return True
     try:
         from teshq.config.settings import get_settings
@@ -87,15 +89,20 @@ def _is_opted_out() -> bool:
 # ---------------------------------------------------------------------------
 
 def _record_local(event_type: str, **data: object) -> None:
-    """Append one JSONL line to the single local metrics file."""
+    """Append one JSONL line to the local metrics file safely across threads."""
     record = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "event_type": event_type,
         **data,
     }
+    line = json.dumps(record) + "\n"
     try:
-        with open(_metrics_file(), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
+        metrics_path = _metrics_file()
+        with _METRICS_WRITE_LOCK:
+            with open(metrics_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            with suppress(OSError):
+                os.chmod(metrics_path, 0o600)
     except OSError:
         pass  # never crash the CLI due to metrics
 

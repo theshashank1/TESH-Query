@@ -114,4 +114,4 @@ TESH-Query/
 
 - **[Installation & Driver Setup](02_installation.md)** — Install TESH-Query and configure database drivers.
 - **[Harness Architecture](03_architecture.md)** — Explore the internal engine architecture.
-- **[CLI Reference](07_cli_reference.md)** — Start querying your database using `teshq chat`.
+- **[CLI Reference](07_cli_reference.md)** — Start exploring your database using `teshq ui` or `teshq query`.

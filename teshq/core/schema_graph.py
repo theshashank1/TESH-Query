@@ -5,9 +5,13 @@ Converts introspected schema into a relational graph with FK relationships
 and generates compressed, token-efficient schema summaries for LLM prompts.
 """
 
+import json
+import re
 from typing import Any, Dict, List, Optional, Set
 
 from pydantic import BaseModel
+
+_TABLE_DEF_RE = re.compile(r"TABLE\s+([a-zA-Z0-9_.]+)\s*\((.*)\)", re.IGNORECASE)
 
 
 def split_schema_cols(cols_str: str) -> List[str]:
@@ -133,8 +137,6 @@ class SchemaGraph(BaseModel):
         Load SchemaGraph from a schema.json file.
         Searches path, then database schema path, then default SCHEMA_DIR.
         """
-        import json
-
         target_path = cls._resolve_schema_file_path(path)
         if not target_path or not target_path.exists():
             return cls(tables={}, joins=[], summary="")
@@ -144,14 +146,14 @@ class SchemaGraph(BaseModel):
                 return cls.from_text(target_path.read_text(encoding="utf-8"))
             with open(target_path, "r", encoding="utf-8") as fh:
                 return cls.from_introspected(json.load(fh))
-        except Exception:
+        except Exception as exc:
+            from teshq.utils.logging import logger
+            logger.warning("Failed to load schema file", path=str(target_path), error=str(exc))
             return cls(tables={}, joins=[], summary="")
 
     @classmethod
     def from_text(cls, schema_text: str, dialect: str = "generic") -> "SchemaGraph":
         """Parse a compressed schema text string into a SchemaGraph."""
-        import re
-
         tables: Dict[str, List[str]] = {}
         joins: List[JoinEdge] = []
         for raw_line in (schema_text or "").splitlines():
@@ -159,7 +161,7 @@ class SchemaGraph(BaseModel):
             if not line:
                 continue
             if line.upper().startswith("TABLE "):
-                m = re.match(r"TABLE\s+([a-zA-Z0-9_.]+)\s*\((.*)\)", line, re.IGNORECASE)
+                m = _TABLE_DEF_RE.match(line)
                 if m:
                     tbl_name = m.group(1)
                     cols_blob = m.group(2).strip()

@@ -10,8 +10,6 @@ import json
 import time
 from typing import Any, Optional
 
-from langchain_core.prompts import ChatPromptTemplate
-
 from teshq.core.dialect import SQLDialect, detect_dialect, get_dialect_rules
 from teshq.core.models import QueryPlan, SQLQuery
 from teshq.core.retry import retry_with_backoff, API_RETRY_CONFIG
@@ -97,6 +95,8 @@ class SQLGenerator:
                 self._plain_llm = llm.bind(response_format={"type": "text"})
             except Exception:
                 self._plain_llm = llm
+        from langchain_core.prompts import ChatPromptTemplate
+
         self._prompt = ChatPromptTemplate.from_messages(
             [
                 ("system", system_prompt),

@@ -5,13 +5,18 @@ This module provides standardized output formatting and data processing
 to ensure consistency between different interfaces.
 """
 
+from __future__ import annotations
+
+from contextlib import suppress
 import json
 import math
+import os
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class OutputFormatter:
@@ -66,6 +71,8 @@ class OutputFormatter:
         """
         if normalize:
             results = OutputFormatter.normalize_results(results)
+
+        import pandas as pd
 
         if not results:
             return pd.DataFrame()
@@ -378,11 +385,16 @@ class QueryResult:
         return target
 
     def to_jsonl(self, path: Union[str, Path]) -> str:
-        """Export results to a line-delimited JSON (JSONL) file."""
+        """Export results to a line-delimited JSON (JSONL) file with 0o600 permissions."""
         target = str(path)
+        parent_dir = os.path.dirname(target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             for row in self._normalized_results:
                 f.write(json.dumps(row, default=str) + "\n")
+        with suppress(OSError):
+            os.chmod(target, 0o600)
         return target
 
     def to_dict(self, include_sql: bool = False) -> Union[List[Dict[str, Any]], Dict[str, Any]]:

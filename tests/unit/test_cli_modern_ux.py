@@ -229,15 +229,8 @@ class TestQueryCLIUX:
         assert "--limit" in result.stdout
 
 
-class TestChatCLIUX:
-    """Tests for teshq chat / repl history and screen clearing."""
-
-    def test_clear_functions_run_cleanly(self):
-        from teshq.cli.chat import clear_command_history, clear_terminal_screen
-
-        # Must execute without raising any exceptions across platforms
-        clear_command_history()
-        clear_terminal_screen()
+class TestInteractiveClipboardUI:
+    """Tests for clipboard copy helper, palette entries, and action hints."""
 
     def test_slash_commands_include_history_and_clear(self):
         from teshq.cli.ui.palette import SLASH_COMMANDS
@@ -250,7 +243,7 @@ class TestChatCLIUX:
         assert "/rerun" in cmd_names
 
     def test_copy_to_clipboard_cross_platform(self):
-        from teshq.cli.chat import copy_to_clipboard
+        from teshq.cli.ui.env import copy_to_clipboard
 
         # Empty string returns False
         assert copy_to_clipboard("") is False

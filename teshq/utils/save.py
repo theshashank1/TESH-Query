@@ -1,12 +1,15 @@
+from __future__ import annotations
+
 import importlib
 import os
 import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from teshq.utils.logging import logger
 
@@ -136,6 +139,8 @@ def resolve_output_path(
 
 def _coerce_dataframe(df: Union[pd.DataFrame, Any]) -> pd.DataFrame:
     """Coerce tabular data inputs into a Pandas DataFrame."""
+    import pandas as pd
+
     return df if isinstance(df, pd.DataFrame) else pd.DataFrame(df)
 
 

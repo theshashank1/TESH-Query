@@ -7,7 +7,7 @@ from decimal import Decimal
 from rich.panel import Panel
 from rich.text import Text
 
-from teshq.cli.chat import _get_env_summary
+from teshq.cli.ui.env import _get_env_summary
 from teshq.cli.ui.ai_context import render_ai_explanation, render_table_suggestion
 from teshq.cli.ui.banner import render_hero_banner, render_hud
 from teshq.cli.ui.blocks import (
@@ -135,10 +135,19 @@ class TestBanner:
 
     def test_env_summary(self):
         """Verify environment summary safely detects state without raising."""
+        from unittest.mock import patch
+
         db_status, db_type, llm_name, _table_count = _get_env_summary()
         assert isinstance(db_status, str)
         assert isinstance(db_type, str)
         assert isinstance(llm_name, str)
+
+        mock_url = "databricks://token:xxx@dbc-123.databricks.com?catalog=raw&schema=bronze"
+        with patch("teshq.config.loader.get_database_url", return_value=mock_url):
+            status2, db_type2, llm2, _ = _get_env_summary(provider_override="local")
+            assert status2 == "Connected"
+            assert db_type2 == "Databricks SQL"
+            assert "Local" in llm2
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

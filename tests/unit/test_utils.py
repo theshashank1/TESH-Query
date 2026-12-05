@@ -97,3 +97,35 @@ class TestSaveUtils:
             path = str(Path(tmp_dir) / "test.db")
             save_to_sqlite(df, db_path=path, table_name="results")
             assert Path(path).exists()
+
+    def test_query_result_to_jsonl_sets_restrictive_permissions(self, tmp_path):
+        import os
+        import stat
+
+        target = tmp_path / "nested" / "out.jsonl"
+        qr = QueryResult(results=[{"id": 1, "name": "Alice"}], query="SELECT 1")
+        out_path = qr.to_jsonl(target)
+        assert Path(out_path).exists()
+        assert stat.S_IMODE(os.stat(out_path).st_mode) & 0o077 == 0
+
+    def test_metrics_collector_bounded_points_and_summary(self):
+        from teshq.utils.logging import MetricsCollector
+
+        mc = MetricsCollector(max_points_per_metric=5)
+        for i in range(10):
+            mc.add_point("lat", float(i))
+            mc.increment_counter("lat")
+        summary = mc.get_summary()["lat"]
+        assert summary["count"] == 5
+        assert summary["min"] == 5.0
+        assert summary["max"] == 9.0
+        assert summary["counter"] == 10
+
+    def test_lazy_top_level_package_exports(self):
+        import teshq
+        import teshq.config as cfg
+
+        assert "TeshQuery" in dir(teshq)
+        assert "get_settings" in dir(cfg)
+        assert callable(teshq.query)
+        assert callable(cfg.get_settings)
