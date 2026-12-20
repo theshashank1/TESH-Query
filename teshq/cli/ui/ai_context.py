@@ -36,9 +36,11 @@ def render_ai_explanation(
     for line in explanation.strip().split("\n"):
         content.append(f"  {line}\n", style=f"{Colors.TEXT_SECONDARY}")
 
+    from rich.markup import escape as _escape_markup
+
     return Panel(
         content,
-        title=f"[{Colors.AI_ACCENT}]{Icons.ai()} {title}[/{Colors.AI_ACCENT}]",
+        title=f"[{Colors.AI_ACCENT}]{Icons.ai()} {_escape_markup(str(title))}[/{Colors.AI_ACCENT}]",
         title_align="left",
         border_style=Colors.AI_ACCENT,
         box=ROUNDED_BOX,
@@ -65,7 +67,7 @@ def render_table_suggestion(
     Used when a query references a nonexistent table.
     """
     hint = Text()
-    hint.append(f"\n  [{Colors.AI_ACCENT}]Did you mean?[/{Colors.AI_ACCENT}]  ")
+    hint.append("\n  Did you mean?  ", style=Colors.AI_ACCENT)
     for i, name in enumerate(suggestions[:5]):
         if i > 0:
             hint.append(f" {Icons.separator()} ", style=f"{Colors.TEXT_GHOST}")

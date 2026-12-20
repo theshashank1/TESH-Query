@@ -17,7 +17,7 @@ from rich.text import Text
 from teshq.cli.ui.theme import (
     Colors,
     Icons,
-    ROUNDED_BOX,
+    OPENCODE_LEFT_BOX,
     console,
 )
 
@@ -66,7 +66,8 @@ def render_hero_banner(
     return Panel(
         banner,
         border_style=Colors.BORDER_FOCUS,
-        box=ROUNDED_BOX,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=(0, 2),
         expand=False,
     )
@@ -196,7 +197,9 @@ def print_cognitive_step(
     )
 
     text = Text()
-    text.append(f"  {bar} ", style="")
+    text.append("  ")
+    text.append_text(Text.from_markup(bar))
+    text.append(" ")
     text.append(f" {title} ", style=f"bold {Colors.TEXT_PRIMARY}")
     if detail:
         text.append(f"— {detail}", style=f"dim {Colors.TEXT_TERTIARY}")

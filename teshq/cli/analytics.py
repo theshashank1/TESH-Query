@@ -120,7 +120,7 @@ def _render_provider_breakdown(breakdown: dict) -> None:
         share = count / total
         bar_len = int(share * 10)
         bar = f"[{Colors.PRIMARY}]{'█' * bar_len}[/{Colors.PRIMARY}][dim]{'░' * (10 - bar_len)}[/dim]"
-        table.add_row(prov.title(), f"{count:,}", f"{share:.1%}", bar)
+        table.add_row(Text(str(prov).title()), f"{count:,}", f"{share:.1%}", bar)
     console.print(table)
     console.print()
 
@@ -142,7 +142,7 @@ def _render_command_breakdown(breakdown: dict) -> None:
     table.add_column("Share", justify="right", style=Colors.TEXT_MUTED)
     total = sum(breakdown.values()) or 1
     for cmd, count in breakdown.items():
-        table.add_row(cmd, f"{count:,}", f"{count / total:.1%}")
+        table.add_row(Text(str(cmd)), f"{count:,}", f"{count / total:.1%}")
     console.print(table)
 
 

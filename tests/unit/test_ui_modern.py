@@ -417,3 +417,81 @@ class TestVisualCoherence:
         assert "SQL" in out
         assert "MYSQL" in out
         assert "SELECT COUNT(*)" in out
+
+    def test_cards_tables_and_cli_views_escape_brackets(self):
+        """Bracketed user/DB text must never trigger Rich MarkupError."""
+        from io import StringIO
+        from rich.console import Console
+        from teshq.cli.analytics import _render_command_breakdown, _render_provider_breakdown
+        from teshq.cli.health import _render_health_checks_table
+        from teshq.cli.ui.cards import render_error_card, render_sql_card
+        from teshq.cli.ui.tables import render_results_table
+
+        buf = StringIO()
+        rec_console = Console(file=buf, width=110, force_terminal=False)
+        rec_console.print(render_sql_card("SELECT :p", dialect="sql[/bad]", parameters={"p": "[/bad]"}, title="SQL [/bad]"))
+        rec_console.print(render_results_table(["col[/bad]"], [["val[/bad]"]], title="Tbl [/bad]", summary="Sum [/bad]"))
+        rec_console.print(render_error_card(RuntimeError("boom [/bad]"), context="ctx [/bad]"))
+        _render_health_checks_table([{"name": "db[/bad]", "status": "ok", "duration_ms": 1, "message": "err [/bad]"}])
+        _render_provider_breakdown({"prov[/bad]": 1})
+        _render_command_breakdown({"cmd[/bad]": 2})
+
+        rendered = buf.getvalue()
+        assert "col[/bad]" in rendered
+        assert "ctx [/bad] Error" in rendered
+
+    def test_analytics_summary_handles_none_numeric_fields(self):
+        """Null token or latency fields in usage_metrics.jsonl must not crash summary."""
+        from unittest.mock import patch
+        from teshq.telemetry import analytics
+
+        events = [
+            {
+                "event_type": "query",
+                "tokens": None,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_ms": None,
+                "exec_ms": 25,
+                "model": None,
+                "provider": None,
+                "success": True,
+            }
+        ]
+        with patch("teshq.telemetry.analytics.load_events", return_value=events):
+            summary = analytics.get_summary()
+        assert summary["total_queries"] == 1
+        assert summary["total_tokens"] == 0
+        assert summary["avg_latency_ms"] == 25.0
+
+    def test_ui_theme_banner_blocks_palette_and_ai_context_fixes(self, monkeypatch):
+        """Verify status_dot('info'), progress clamping, markup rendering, and bracket escaping."""
+        from io import StringIO
+        from rich.console import Console
+        from teshq.cli.ui.ai_context import render_ai_explanation, render_table_suggestion
+        from teshq.cli.ui.banner import print_cognitive_step
+        from teshq.cli.ui.blocks import CommandBlock
+        from teshq.cli.ui.palette import render_command_list
+        from teshq.cli.ui.theme import Colors, badge, dim_label, progress_bar, status_dot
+
+        assert Colors.INFO in status_dot("info")
+        assert Colors.ERROR not in status_dot("info")
+        assert progress_bar(1.8, width=10).count("━") == 10
+        assert progress_bar(-0.5, width=10).count("━") == 10
+
+        buf = StringIO()
+        rec_console = Console(file=buf, width=100, force_terminal=False)
+        monkeypatch.setattr("teshq.cli.ui.banner.console", rec_console)
+
+        print_cognitive_step(2, 4, "Planning", "ranking tables")
+        rec_console.print(render_table_suggestion("cust", ["customers"]))
+        rec_console.print(render_ai_explanation("Join tables", title="Note [/bad]"))
+        rec_console.print(CommandBlock("q").set_sql("SELECT :p", parameters={"p": "[/bad]"}).render())
+        rec_console.print(render_command_list(extra_items=[("/x[/bad]", "desc[/bad]")]))
+        rec_console.print(badge("tag[/bad]"))
+        rec_console.print(dim_label("k[/bad]", "v[/bad]"))
+
+        rendered = buf.getvalue()
+        assert "[#" not in rendered
+        assert "Did you mean?  customers" in rendered
+        assert "Note [/bad]" in rendered

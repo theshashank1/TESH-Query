@@ -28,12 +28,46 @@ _SYSTEM_SCHEMAS = {
     "information_schema",
     "pg_catalog",
     "pg_toast",
+    "pg_internal",
     "sys",
-    "INFORMATION_SCHEMA",
+    "system",
+    "sysaux",
+    "outln",
+    "dbsnmp",
+    "ctxsys",
+    "mdsys",
+    "ordsys",
+    "orddata",
+    "xdb",
+    "wmsys",
+    "audsys",
+    "lbacsys",
+    "ojvmsys",
+    "olapsys",
+    "dvsys",
+    "appqossys",
+    "flows_files",
+    "gsmadmin_internal",
     "mysql",
     "performance_schema",
     "ndbinfo",
+    "snowflake",
+    "snowflake_sample_data",
+    "guest",
+    "cdc",
 }
+
+_SCHEMA_SCOPED_DIALECTS = frozenset({
+    "MYSQL", "SNOWFLAKE", "DATABRICKS", "BIGQUERY", "TRINO", "PRESTO", "ATHENA", "CLICKHOUSE",
+})
+
+
+def _is_system_schema(schema_name: str) -> bool:
+    """Return True when *schema_name* is an internal DB system schema or role namespace."""
+    low = (schema_name or "").strip().lower()
+    if low in _SYSTEM_SCHEMAS:
+        return True
+    return low.startswith(("pg_temp_", "pg_toast_temp_", "db_", "apex_"))
 
 
 def _create_introspect_engine(resolved_url: str, schema_name: Optional[str]) -> Tuple[str, Any, Any]:
@@ -122,8 +156,6 @@ def _resolve_target_schemas(
     schema_name: Optional[str],
 ) -> Tuple[List[Optional[str]], Optional[str]]:
     """Determine list of schemas to introspect and the default schema name."""
-    from teshq.core.dialect import SQLDialect
-
     try:
         default_schema = inspector.default_schema_name
     except Exception:
@@ -131,10 +163,11 @@ def _resolve_target_schemas(
 
     if schema_name is not None:
         return [schema_name], default_schema
-    if dialect == SQLDialect.MYSQL and default_schema:
+    dialect_key = (getattr(dialect, "name", None) or str(dialect or "")).upper()
+    if dialect_key in _SCHEMA_SCOPED_DIALECTS and default_schema:
         return [default_schema], default_schema
     try:
-        user_schemas = [s for s in inspector.get_schema_names() if s not in _SYSTEM_SCHEMAS]
+        user_schemas = [s for s in inspector.get_schema_names() if not _is_system_schema(s)]
         if len(user_schemas) > 1:
             return user_schemas, default_schema  # type: ignore[return-value]
     except Exception:

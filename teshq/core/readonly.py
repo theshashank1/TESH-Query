@@ -325,9 +325,24 @@ def _exec_scalar(dbapi_connection: Any, sql: str) -> Any:
             pass
 
 
+def _is_dbapi_autocommit(dbapi_connection: Any) -> bool:
+    """Safely check DBAPI autocommit across boolean properties and PyMySQL-style methods."""
+    attr = getattr(dbapi_connection, "autocommit", False)
+    if callable(attr):
+        if hasattr(dbapi_connection, "autocommit_mode"):
+            return bool(getattr(dbapi_connection, "autocommit_mode"))
+        if hasattr(dbapi_connection, "get_autocommit"):
+            try:
+                return bool(dbapi_connection.get_autocommit())
+            except Exception:
+                return False
+        return False
+    return bool(attr)
+
+
 def _commit_if_not_autocommit(dbapi_connection: Any) -> None:
     """Commit session-scoped SET commands so they survive subsequent rollbacks."""
-    if getattr(dbapi_connection, "autocommit", False):
+    if _is_dbapi_autocommit(dbapi_connection):
         return
     if hasattr(dbapi_connection, "commit"):
         dbapi_connection.commit()
@@ -361,7 +376,14 @@ def _enforce_postgresql_connection(dbapi_conn: Any, is_begin: bool = False) -> N
         _exec_scalar(dbapi_conn, "SET TRANSACTION READ ONLY")
     else:
         _exec_scalar(dbapi_conn, "SET default_transaction_read_only = on")
-        _exec_scalar(dbapi_conn, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        try:
+            _exec_scalar(dbapi_conn, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "unimplemented" not in msg and "not supported" not in msg:
+                raise
+            if hasattr(dbapi_conn, "rollback"):
+                dbapi_conn.rollback()
         _commit_if_not_autocommit(dbapi_conn)
     ro_state = _exec_scalar(dbapi_conn, "SHOW transaction_read_only")
     if not is_begin:
@@ -401,7 +423,7 @@ def _read_mysql_readonly_flag(dbapi_conn: Any) -> Any:
 
 def _enforce_mysql_connection(dbapi_conn: Any, is_begin: bool = False) -> None:
     """Apply and verify MySQL/MariaDB read-only session & transaction settings."""
-    if is_begin and not getattr(dbapi_conn, "autocommit", False):
+    if is_begin and not _is_dbapi_autocommit(dbapi_conn):
         _exec_scalar(dbapi_conn, "SET TRANSACTION READ ONLY")
     else:
         _exec_scalar(dbapi_conn, "SET SESSION TRANSACTION READ ONLY")
@@ -426,8 +448,12 @@ def _enforce_oracle_connection(dbapi_conn: Any) -> None:
 
 
 def _enforce_clickhouse_connection(dbapi_conn: Any) -> None:
-    """Apply and verify ClickHouse readonly=1 session setting."""
-    _exec_scalar(dbapi_conn, "SET readonly = 1")
+    """Apply and verify ClickHouse readonly=1 session setting (tolerate already-readonly accounts)."""
+    try:
+        _exec_scalar(dbapi_conn, "SET readonly = 1")
+    except Exception as exc:
+        if "readonly" not in str(exc).lower():
+            raise
     ro_val = _exec_scalar(dbapi_conn, "SELECT value FROM system.settings WHERE name = 'readonly'")
     if str(ro_val or "").strip() != "1":
         raise ReadOnlyEnforcementError(

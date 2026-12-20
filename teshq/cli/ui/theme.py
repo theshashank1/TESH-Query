@@ -1,9 +1,10 @@
 """
-TESH-Query — "Slate & Ocean Teal" Design System.
+TESH-Query — OpenCode Charcoal & Warm Peach Design System.
 
-A cohesive, adaptive design language for terminal interfaces.
-Clean neutral slate neutrals paired with ocean teal and sky accents ensure
-crisp legibility on both dark and light terminal themes.
+Follows the official OpenCode TUI palette:
+  - Matte charcoal canvas (#0a0a0a) and elevated dark panels (#141414 / #1e1e1e)
+  - Warm peach primary (#fab283), sky secondary (#5c9cf5), soft violet AI (#9d7cd8)
+  - Crisp sage success (#7fd88f), warm amber warning (#f5a742), coral error (#e06c75)
 """
 
 import sys
@@ -16,59 +17,59 @@ from rich.text import Text
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  COLOR PALETTE — "Slate & Ocean Teal"
+#  COLOR PALETTE — OpenCode Theme
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class Colors:
-    """Cohesive Slate & Ocean Teal color tokens."""
+    """Official OpenCode TUI color tokens."""
 
-    # Surfaces (4-layer slate depth for badges & explicit fills)
-    BG_VOID = "#0B1120"
-    BG_BASE = "#0F172A"
-    SURFACE_1 = "#1E293B"
-    SURFACE_2 = "#273549"
-    SURFACE_3 = "#334155"
+    # Surfaces (OpenCode dark matte layers)
+    BG_VOID = "#0a0a0a"
+    BG_BASE = "#141414"
+    SURFACE_1 = "#141414"
+    SURFACE_2 = "#1e1e1e"
+    SURFACE_3 = "#282828"
 
-    # Borders (3-tier slate)
-    BORDER_NONE = "#1E293B"
-    BORDER_SUBTLE = "#334155"
-    BORDER_DEFAULT = "#475569"
-    BORDER_FOCUS = "#14B8A6"
+    # Borders (subtle matte borders + warm peach focus)
+    BORDER_NONE = "#141414"
+    BORDER_SUBTLE = "#282828"
+    BORDER_DEFAULT = "#3c3c3c"
+    BORDER_FOCUS = "#fab283"
 
-    # Brand — Ocean Teal
-    PRIMARY = "#14B8A6"
-    PRIMARY_HOVER = "#2DD4BF"
-    PRIMARY_MUTED = "#0D9488"
-    PRIMARY_GLOW = "#5EEAD4"
+    # Brand — OpenCode Warm Peach
+    PRIMARY = "#fab283"
+    PRIMARY_HOVER = "#fcc8a5"
+    PRIMARY_MUTED = "#d99262"
+    PRIMARY_GLOW = "#ffd9bf"
 
     # Semantic State
-    SUCCESS = "#10B981"
-    SUCCESS_DIM = "#059669"
-    WARNING = "#F59E0B"
-    WARNING_DIM = "#D97706"
-    ERROR = "#F43F5E"
-    ERROR_DIM = "#E11D48"
-    INFO = "#38BDF8"
+    SUCCESS = "#7fd88f"
+    SUCCESS_DIM = "#5eb870"
+    WARNING = "#f5a742"
+    WARNING_DIM = "#d18a2e"
+    ERROR = "#e06c75"
+    ERROR_DIM = "#be505a"
+    INFO = "#56b6c2"
 
     # Special Accents
-    AI_ACCENT = "#38BDF8"
-    DB_ACCENT = "#2DD4BF"
-    SQL_ACCENT = "#7DD3FC"
+    AI_ACCENT = "#9d7cd8"
+    DB_ACCENT = "#56b6c2"
+    SQL_ACCENT = "#5c9cf5"
 
     # Text (adaptive 5-tier hierarchy)
     TEXT_PRIMARY = "default"
     TEXT_SECONDARY = "default"
-    TEXT_TERTIARY = "#94A3B8"
-    TEXT_MUTED = "#64748B"
-    TEXT_GHOST = "#475569"
+    TEXT_TERTIARY = "#a0a0a0"
+    TEXT_MUTED = "#808080"
+    TEXT_GHOST = "#484848"
 
     # Backward-compatibility aliases
     PRIMARY_LIGHT = PRIMARY_HOVER
     PRIMARY_DARK = PRIMARY_MUTED
-    SECONDARY = AI_ACCENT
-    SECONDARY_DIM = "#0284C7"
+    SECONDARY = "#5c9cf5"
+    SECONDARY_DIM = "#3e78c8"
     ACCENT = AI_ACCENT
-    ACCENT_HOT = "#0EA5E9"
+    ACCENT_HOT = "#b496e8"
     TEAL = DB_ACCENT
     SUCCESS_DARK = SUCCESS_DIM
     WARNING_DARK = WARNING_DIM
@@ -358,6 +359,7 @@ class Icons:
 
 
 ROUNDED_BOX = box.ROUNDED
+OPENCODE_LEFT_BOX = box.Box("┃   \n┃   \n┃   \n┃   \n┃   \n┃   \n┃   \n┃   \n")
 SIMPLE_BOX = box.SIMPLE
 MINIMAL_BOX = box.SIMPLE_HEAVY
 ASCII_BOX = box.ASCII
@@ -368,19 +370,19 @@ DOUBLE_BOX = box.ROUNDED
 
 
 GRADIENT_AURORA: List[str] = [
-    "#5EEAD4", "#2DD4BF", "#14B8A6", "#38BDF8", "#0EA5E9", "#0284C7",
+    "#ffd9bf", "#fcc8a5", "#fab283", "#9d7cd8", "#5c9cf5", "#56b6c2",
 ]
 
 GRADIENT_OCEAN: List[str] = [
-    "#2DD4BF", "#14B8A6", "#38BDF8", "#0EA5E9", "#0284C7", "#14B8A6",
+    "#fab283", "#f5a742", "#5c9cf5", "#9d7cd8", "#7fd88f", "#56b6c2",
 ]
 
 GRADIENT_SUNSET: List[str] = [
-    "#F59E0B", "#FB7185", "#38BDF8", "#14B8A6", "#2DD4BF", "#5EEAD4",
+    "#fab283", "#e06c75", "#9d7cd8", "#5c9cf5", "#7fd88f", "#fcc8a5",
 ]
 
 GRADIENT_NEON: List[str] = [
-    "#5EEAD4", "#2DD4BF", "#10B981", "#38BDF8", "#0EA5E9", "#14B8A6",
+    "#fab283", "#f5a742", "#7fd88f", "#56b6c2", "#5c9cf5", "#9d7cd8",
 ]
 
 
@@ -416,14 +418,18 @@ RICH_THEME = Theme({
 
 def badge(label: str, color: str = Colors.PRIMARY) -> str:
     """Inline colored badge/pill for tags."""
-    return f"[bold {color} on {Colors.SURFACE_1}] {label} [/bold {color} on {Colors.SURFACE_1}]"
+    from rich.markup import escape as _escape_markup
+
+    return f"[bold {color} on {Colors.SURFACE_1}] {_escape_markup(str(label))} [/bold {color} on {Colors.SURFACE_1}]"
 
 
 def dim_label(label: str, value: str, sep: str = ":") -> str:
     """A dim label followed by a bright value."""
+    from rich.markup import escape as _escape_markup
+
     return (
-        f"[{Colors.TEXT_TERTIARY}]{label}{sep}[/{Colors.TEXT_TERTIARY}] "
-        f"[bold {Colors.TEXT_PRIMARY}]{value}[/bold {Colors.TEXT_PRIMARY}]"
+        f"[{Colors.TEXT_TERTIARY}]{_escape_markup(str(label))}{_escape_markup(str(sep))}[/{Colors.TEXT_TERTIARY}] "
+        f"[bold {Colors.TEXT_PRIMARY}]{_escape_markup(str(value))}[/bold {Colors.TEXT_PRIMARY}]"
     )
 
 
@@ -434,7 +440,8 @@ def progress_bar(
     empty_color: str = Colors.TEXT_GHOST,
 ) -> str:
     """Render a single-line progress/percentage bar."""
-    filled = int(fraction * width)
+    clamped = max(0.0, min(1.0, float(fraction)))
+    filled = int(clamped * width)
     empty = width - filled
     return (
         f"[{fill_color}]{'━' * filled}[/{fill_color}]"
@@ -446,12 +453,13 @@ def status_dot(state: str = "ok") -> str:
     """Return a colored status dot based on state."""
     if state == "ok":
         return f"[bold {Colors.SUCCESS}]{Icons.dot_filled()}[/bold {Colors.SUCCESS}]"
-    elif state == "warn":
+    if state == "warn":
         return f"[bold {Colors.WARNING}]{Icons.dot_filled()}[/bold {Colors.WARNING}]"
-    elif state == "ai":
+    if state == "info":
+        return f"[bold {Colors.INFO}]{Icons.dot_filled()}[/bold {Colors.INFO}]"
+    if state == "ai":
         return f"[bold {Colors.AI_ACCENT}]{Icons.dot_pulse()}[/bold {Colors.AI_ACCENT}]"
-    else:
-        return f"[bold {Colors.ERROR}]{Icons.dot_filled()}[/bold {Colors.ERROR}]"
+    return f"[bold {Colors.ERROR}]{Icons.dot_filled()}[/bold {Colors.ERROR}]"
 
 
 def latency_color(ms: int) -> str:

@@ -37,6 +37,8 @@ def _render_health_checks_table(checks: list) -> None:
         title_justify="left",
         expand=False,
     )
+    from rich.markup import escape as _escape_markup
+
     table.add_column("Component", style=f"bold {Colors.PRIMARY}")
     table.add_column("Status", justify="center")
     table.add_column("Latency", justify="right", style=f"dim {Colors.TEXT_MUTED}")
@@ -49,7 +51,12 @@ def _render_health_checks_table(checks: list) -> None:
             status_enum = HealthStatus.UNHEALTHY
         duration_ms = check.get("duration_ms", 0)
         dur_str = f"{duration_ms:.1f}ms" if duration_ms > 0 else "<1ms"
-        table.add_row(check.get("name", "N/A"), format_status(status_enum), dur_str, check.get("message", ""))
+        table.add_row(
+            _escape_markup(str(check.get("name", "N/A"))),
+            format_status(status_enum),
+            dur_str,
+            _escape_markup(str(check.get("message", ""))),
+        )
     console.print(table)
 
 

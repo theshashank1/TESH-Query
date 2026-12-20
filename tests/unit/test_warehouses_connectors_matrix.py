@@ -455,3 +455,150 @@ class TestConnectorOptionalDriverNormalization:
 
         seen_schemas = [call.kwargs.get("schema") for call in mock_inspector.get_table_names.call_args_list]
         assert seen_schemas == ["shop_db", "analytics_db"]
+
+
+class TestDatabricksSnowflakeOltpOlapFixes:
+    """Regression suite for Databricks, Snowflake, OLTP, OLAP, and CLI builder fixes."""
+
+    def test_databricks_and_snowflake_connect_timeouts_and_trino(self):
+        sf_args = UnifiedDatabaseConnector.get_connector("snowflake://u:p@acct/db/pub").get_engine_args(
+            "snowflake://u:p@acct/db/pub", {"connect_timeout": 12}
+        )
+        assert sf_args["connect_args"]["login_timeout"] == 12
+        assert sf_args["connect_args"]["network_timeout"] == 30
+        assert sf_args["connect_args"]["client_session_keep_alive"] is True
+
+        dbx_args = UnifiedDatabaseConnector.get_connector(
+            "databricks://token:dapi@h?http_path=/sql/1.0/warehouses/x"
+        ).get_engine_args("databricks://token:dapi@h?http_path=/sql/1.0/warehouses/x", {"connect_timeout": 18})
+        assert dbx_args["connect_args"]["_socket_timeout"] == 18
+
+        trino_args = UnifiedDatabaseConnector.get_connector("trino://u@h:8080/hive/default").get_engine_args(
+            "trino://u@h:8080/hive/default", {"connect_timeout": 14}
+        )
+        assert trino_args["connect_args"]["request_timeout"] == 14
+
+    def test_clickhouse_redshift_mssql_driver_fallback_and_duckdb_motherduck(self, monkeypatch):
+        from teshq.core.connectors import (
+            ClickHouseConnector,
+            DuckDBConnector,
+            MSSQLConnector,
+            RedshiftConnector,
+        )
+
+        ch = ClickHouseConnector()
+        assert ch.normalize_url("clickhouse://u:p@host:9000/db").startswith("clickhouse+native://")
+        http_url = ch.normalize_url("clickhouse://u:p@host:8123/db")
+        assert http_url.startswith("clickhouse+connect://")
+        assert ch.get_engine_args(http_url, {})["connect_args"]["settings"] == {"readonly": 1}
+
+        monkeypatch.setitem(sys.modules, "clickhouse_connect", MagicMock())
+        monkeypatch.setitem(sys.modules, "clickhouse_driver", None)
+        assert ch.normalize_url("clickhouse://u:p@host/db").startswith("clickhouse+connect://")
+
+        rs = RedshiftConnector()
+        monkeypatch.setitem(sys.modules, "psycopg2", None)
+        monkeypatch.setitem(sys.modules, "redshift_connector", MagicMock())
+        assert rs.normalize_url("redshift://u:p@cluster:5439/db").startswith("redshift+redshift_connector://")
+
+        ms = MSSQLConnector()
+        monkeypatch.setitem(sys.modules, "pymssql", None)
+        monkeypatch.setitem(sys.modules, "pyodbc", MagicMock())
+        assert ms.normalize_url("sqlserver://u:p@host:1433/db").startswith("mssql+pyodbc://")
+        assert ms.get_engine_args("mssql+pyodbc://u:p@host:1433/db", {"connect_timeout": 9})["connect_args"] == {
+            "timeout": 9
+        }
+        assert ms.get_engine_args("mssql+pymssql://u:p@host:1433/db", {"connect_timeout": 9})["connect_args"] == {
+            "login_timeout": 9,
+            "timeout": 300,
+        }
+
+        duck = DuckDBConnector()
+        assert "connect_args" not in duck.get_engine_args("duckdb:///md:analytics_db", {})
+        assert duck.get_engine_args("duckdb:///local.duckdb", {})["connect_args"] == {"read_only": True}
+
+    def test_lakehouse_relative_paths_and_probe_rollback(self):
+        from teshq.core.connectors import DeltaLakeConnector, LakehouseConnector
+
+        assert DeltaLakeConnector._parse_lake_path("delta:///./data/delta") == "./data/delta"
+        assert LakehouseConnector._parse_path("lakehouse:///C:/data/pq") == "C:/data/pq"
+        assert LakehouseConnector._parse_path("lakehouse:///tmp/pq") == "/tmp/pq"
+
+        fake_conn = MagicMock()
+        fake_conn.execute.side_effect = [RuntimeError("bad version()"), MagicMock(fetchone=lambda: (1,))]
+        row = UnifiedDatabaseConnector._execute_probe_query(fake_conn, "SELECT version()")
+        assert row == (1,)
+        assert fake_conn.rollback.call_count == 1
+
+    def test_snowflake_variant_escape_hyphenated_identifiers_and_scoped_introspect(self):
+        from sqlalchemy import text
+        from sqlalchemy.dialects import postgresql
+        from teshq.cli.db import _build_preview_query
+        from teshq.core.connection import ConnectionManager
+        from teshq.core.schema_graph import SchemaGraph
+
+        escaped_variant = ConnectionManager._escape_nonbind_colons(
+            "SELECT payload['user']:sub_key, arr[:3] FROM events WHERE id = :id",
+            {"id": 7},
+        )
+        compiled = text(escaped_variant).compile(dialect=postgresql.dialect())
+        assert list(compiled.params.keys()) == ["id"]
+        assert "payload['user']:sub_key" in str(compiled)
+        assert "arr[:3]" in str(compiled)
+
+        sg = SchemaGraph.from_text("TABLE `my-proj.my_ds.orders`(id INT PK, total REAL)")
+        assert sg.get_all_tables() == ["my-proj.my_ds.orders"]
+        assert (
+            _build_preview_query("my-proj.my_ds.orders", 5, "bigquery://my-proj/my_ds")
+            == "SELECT * FROM `my-proj`.my_ds.orders LIMIT 5"
+        )
+
+        mock_engine = MagicMock()
+        mock_inspector = MagicMock()
+        mock_inspector.default_schema_name = "PUBLIC"
+        mock_inspector.get_schema_names.return_value = ["SNOWFLAKE", "SNOWFLAKE_SAMPLE_DATA", "PUBLIC", "ANALYTICS"]
+        mock_inspector.get_table_names.return_value = []
+        mock_inspector.get_view_names.return_value = []
+        with patch("teshq.core.connectors.UnifiedDatabaseConnector.create_engine", return_value=mock_engine), patch(
+            "teshq.core.introspect.inspect", return_value=mock_inspector
+        ):
+            introspect_db(db_url="snowflake://u:p@acct/DB/PUBLIC", detect_relationships=False)
+        mock_inspector.get_table_names.assert_called_once_with(schema="PUBLIC")
+
+    def test_cli_config_builders_quote_and_handle_empty_passwords(self):
+        from teshq.cli.config import (
+            _build_db_url_from_flags,
+            _prompt_clickhouse_url,
+            _prompt_databricks_url,
+            _prompt_lakehouse_url,
+            _prompt_snowflake_url,
+        )
+
+        with patch("teshq.cli.config.prompt", side_effect=[
+            "xy12345.us-east-1", "alice@company.com", "PROD", "PUBLIC", "WH 1", "SYS ADMIN"
+        ]), patch("teshq.cli.config.getpass", return_value=""):
+            sf_url = _prompt_snowflake_url("")
+        assert sf_url.startswith("snowflake://alice%40company.com@xy12345.us-east-1/")
+        assert ":@" not in sf_url
+        assert "warehouse=WH+1" in sf_url
+
+        with patch("teshq.cli.config.prompt", side_effect=[
+            "adb-123.azuredatabricks.net", "/sql/1.0/warehouses/x", "main", "default"
+        ]), patch("teshq.cli.config.getpass", return_value="dapi_tok"):
+            dbx_url = _prompt_databricks_url("")
+        assert "http_path=%2Fsql%2F1.0%2Fwarehouses%2Fx" in dbx_url
+
+        with patch("teshq.cli.config.prompt", side_effect=["ch.host", "8123", "default", "default"]), patch(
+            "teshq.cli.config.getpass", return_value="pw"
+        ):
+            assert _prompt_clickhouse_url("").startswith("clickhouse+connect://")
+
+        with patch("teshq.cli.config.prompt", return_value="./data/delta"):
+            assert _prompt_lakehouse_url("delta", "Delta", "./data/delta", "") == "delta:///./data/delta"
+
+        assert _build_db_url_from_flags("sqlserver", "sa", "pw", "db.host", None, "app").startswith(
+            "mssql+pymssql://sa:pw@db.host:1433/"
+        )
+        assert _build_db_url_from_flags("snowflake", "alice@co.com", "pw", "acct", None, "db").startswith(
+            "snowflake://alice%40co.com:pw@acct:443/"
+        )

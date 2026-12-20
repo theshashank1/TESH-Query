@@ -325,7 +325,7 @@ def get_dialect_rules(dialect: SQLDialect) -> str:
             "- String concat: col1 || col2 or CONCAT(col1, col2).\n"
             "- Use ILIKE for case-insensitive string matching.\n"
             "- DuckDB supports GROUP BY ALL to auto-group all non-aggregate SELECT cols.\n"
-            "- DuckDB supports SELECT * EXCLUDE (col1, col2) to drop specific cols.\n"
+            "- Specify explicit column names in SELECT (avoid SELECT *).\n"
             "- DuckDB can directly query Parquet/CSV files: SELECT * FROM 'file.parquet'.\n"
             "- Null replacement: IFNULL(x, y) or COALESCE(x, y).\n"
         ),
@@ -498,7 +498,7 @@ def get_dialect_hints(dialect: SQLDialect) -> str:
             "- Current: current_date, current_timestamp (no parens)\n"
             "- Parts: EXTRACT(YEAR FROM d) or year(d)\n"
             "- Concat: a || b or CONCAT(a, b)\n"
-            "- GROUP BY ALL, SELECT * EXCLUDE (col)\n"
+            "- GROUP BY ALL supported; always specify explicit SELECT columns (no SELECT *)\n"
             "- Query files: SELECT * FROM 'file.parquet'\n"
             "- Row limit: LIMIT N\n"
         ),

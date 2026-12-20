@@ -70,7 +70,7 @@ PANEL_DB = "🗄️ Database Options (Power Users & Scripting)"
 PANEL_AI = "🤖 AI Provider Options (Power Users & Scripting)"
 PANEL_STORAGE = "⚙️ Storage & Settings"
 
-_LAKEHOUSE_SCHEME_PREFIXES = ("/", "s3://", "gcs://", "http://", "https://", "abfss://")
+_LAKEHOUSE_SCHEME_PREFIXES = ("/", "./", "../", "s3://", "gcs://", "http://", "https://", "abfss://")
 
 _DB_DEFAULT_PORTS: Dict[str, int] = {
     "postgresql": 5432,
@@ -86,6 +86,10 @@ _DB_DEFAULT_PORTS: Dict[str, int] = {
     "trino": 8080,
     "presto": 8080,
     "cassandra": 9042,
+    "snowflake": 443,
+    "databricks": 443,
+    "bigquery": 443,
+    "athena": 443,
 }
 
 _QUICK_ACTIONS: Tuple[Tuple[str, str], ...] = (
@@ -141,12 +145,16 @@ def _resolve_db_dashboard_row(db_url: str) -> Tuple[str, str]:
                 if is_accessible
                 else f"[{Colors.ERROR}]● File Not Found[/{Colors.ERROR}]"
             )
-            return status_tag, f"[{Colors.TEXT_SECONDARY}]{masked}[/{Colors.TEXT_SECONDARY}]"
+            from rich.markup import escape as _escape_markup
+
+            return status_tag, f"[{Colors.TEXT_SECONDARY}]{_escape_markup(str(masked))}[/{Colors.TEXT_SECONDARY}]"
 
         masked = _format_remote_db_uri(url_obj, backend)
+        from rich.markup import escape as _escape_markup
+
         return (
             f"[{Colors.SUCCESS}]● Connected[/{Colors.SUCCESS}]",
-            f"[{Colors.TEXT_SECONDARY}]{masked}[/{Colors.TEXT_SECONDARY}]",
+            f"[{Colors.TEXT_SECONDARY}]{_escape_markup(str(masked))}[/{Colors.TEXT_SECONDARY}]",
         )
     except Exception:
         return (
@@ -180,9 +188,11 @@ def _shorten_path_display(raw_path: str) -> str:
 
 def _resolve_ai_dashboard_row(config: Dict[str, Any]) -> Tuple[str, str, str]:
     """Return (ai_status_markup, ai_name, ai_detail_markup) for dashboard display."""
+    from rich.markup import escape as _escape_markup
+
     provider = config.get("LLM_PROVIDER", "google").lower()
     if provider == "azure":
-        deployment = config.get("AZURE_OPENAI_DEPLOYMENT", "—")
+        deployment = _escape_markup(str(config.get("AZURE_OPENAI_DEPLOYMENT", "—")))
         api_key = config.get("AZURE_OPENAI_API_KEY", "") or os.environ.get("AZURE_OPENAI_API_KEY", "")
         ai_status = (
             f"[{Colors.SUCCESS}]● Ready[/{Colors.SUCCESS}]"
@@ -193,7 +203,7 @@ def _resolve_ai_dashboard_row(config: Dict[str, Any]) -> Tuple[str, str, str]:
 
     if provider == "local":
         model_path = config.get("LOCAL_MODEL_PATH", "") or _find_default_gguf_path()
-        display_m = _shorten_path_display(model_path)
+        display_m = _escape_markup(str(_shorten_path_display(model_path)))
         ai_status = (
             f"[{Colors.SUCCESS}]● Ready[/{Colors.SUCCESS}]"
             if model_path
@@ -201,7 +211,7 @@ def _resolve_ai_dashboard_row(config: Dict[str, Any]) -> Tuple[str, str, str]:
         )
         return ai_status, "Local GGUF", f"[{Colors.TEXT_SECONDARY}]{display_m}[/{Colors.TEXT_SECONDARY}]"
 
-    model = config.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    model = _escape_markup(str(config.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)))
     api_key = config.get("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")
     ai_status = (
         f"[{Colors.SUCCESS}]● Ready[/{Colors.SUCCESS}]"
@@ -243,9 +253,11 @@ def _resolve_named_connections_row() -> Optional[Tuple[str, str]]:
     summary = ", ".join(names[:5])
     if len(names) > 5:
         summary += f" (+{len(names) - 5} more)"
+    from rich.markup import escape as _escape_markup
+
     return (
         f"[{Colors.SUCCESS}]● {len(conns)} configured[/{Colors.SUCCESS}]",
-        f"[{Colors.TEXT_SECONDARY}]{summary}[/{Colors.TEXT_SECONDARY}]",
+        f"[{Colors.TEXT_SECONDARY}]{_escape_markup(summary)}[/{Colors.TEXT_SECONDARY}]",
     )
 
 
@@ -286,10 +298,12 @@ def display_config_dashboard() -> None:
         ai_status,
         f"[bold {Colors.PRIMARY}]{ai_name}[/bold {Colors.PRIMARY}]  {ai_detail}",
     )
+    from rich.markup import escape as _escape_markup
+
     table.add_row(
         "Exports",
         f"[{Colors.SUCCESS}]● Ready[/{Colors.SUCCESS}]",
-        f"[{Colors.TEXT_SECONDARY}]{display_output}[/{Colors.TEXT_SECONDARY}]",
+        f"[{Colors.TEXT_SECONDARY}]{_escape_markup(str(display_output))}[/{Colors.TEXT_SECONDARY}]",
     )
 
     panel = Panel(
@@ -429,9 +443,12 @@ def _prompt_duckdb_url(indent: str) -> str:
 
 
 def _prompt_lakehouse_url(scheme: str, label: str, default_dir: str, indent: str) -> str:
-    lake_path = prompt(f"{indent}{label} (local or s3/gcs/abfss)", default=default_dir)
-    if not lake_path.startswith(_LAKEHOUSE_SCHEME_PREFIXES):
+    lake_path = prompt(f"{indent}{label} (local or s3/gcs/abfss)", default=default_dir).strip()
+    is_win_drive = len(lake_path) >= 2 and lake_path[1] == ":"
+    if not lake_path.startswith(_LAKEHOUSE_SCHEME_PREFIXES) and not is_win_drive:
         lake_path = "/" + lake_path
+    elif lake_path.startswith(("./", "../")) or is_win_drive:
+        return f"{scheme}:///{lake_path}"
     return f"{scheme}://{lake_path}"
 
 
@@ -445,10 +462,13 @@ def _prompt_catalog_engine_url(scheme: str, label: str, default_user: str, defau
 
 
 def _prompt_athena_url(indent: str) -> str:
-    region = prompt(f"{indent}AWS Region", default="us-east-1")
-    s3_staging = prompt(f"{indent}S3 Staging Directory (e.g. s3://my-bucket/athena-results/)")
-    database = prompt(f"{indent}Database / Workgroup", default="default")
-    return f"awsathena+rest://:@athena.{region}.amazonaws.com:443/{database}?s3_staging_dir={quote_plus(s3_staging)}"
+    region = prompt(f"{indent}AWS Region", default="us-east-1").strip()
+    s3_staging = prompt(f"{indent}S3 Staging Directory (e.g. s3://my-bucket/athena-results/)").strip()
+    database = prompt(f"{indent}Database / Workgroup", default="default").strip()
+    return (
+        f"awsathena+rest://:@athena.{region}.amazonaws.com:443/{quote_plus(database)}"
+        f"?s3_staging_dir={quote_plus(s3_staging)}"
+    )
 
 
 def _prompt_bigquery_url(indent: str) -> str:
@@ -465,20 +485,21 @@ def _prompt_bigquery_url(indent: str) -> str:
 
 
 def _prompt_snowflake_url(indent: str) -> str:
-    account = prompt(f"{indent}Account Identifier (e.g., xy12345.us-east-1)")
-    user = prompt(f"{indent}Username")
-    password = getpass(f"{indent}Password: ")
-    database = prompt(f"{indent}Database")
-    schema = prompt(f"{indent}Schema (optional)", default="PUBLIC")
-    warehouse = prompt(f"{indent}Warehouse (optional)", default="")
-    role = prompt(f"{indent}Role (optional)", default="")
+    account = prompt(f"{indent}Account Identifier (e.g., xy12345.us-east-1)").strip()
+    user = prompt(f"{indent}Username").strip()
+    password = getpass(f"{indent}Password (leave empty for SSO / key-pair): ")
+    database = prompt(f"{indent}Database").strip()
+    schema = prompt(f"{indent}Schema (optional)", default="PUBLIC").strip()
+    warehouse = prompt(f"{indent}Warehouse (optional)", default="").strip()
+    role = prompt(f"{indent}Role (optional)", default="").strip()
 
-    url = f"snowflake://{user}:{quote_plus(password)}@{account}/{database}/{schema}"
+    auth = f"{quote_plus(user)}:{quote_plus(password)}" if password else quote_plus(user)
+    url = f"snowflake://{auth}@{account}/{quote_plus(database)}/{quote_plus(schema)}"
     params = []
     if warehouse:
-        params.append(f"warehouse={warehouse}")
+        params.append(f"warehouse={quote_plus(warehouse)}")
     if role:
-        params.append(f"role={role}")
+        params.append(f"role={quote_plus(role)}")
     return f"{url}?{'&'.join(params)}" if params else url
 
 
@@ -489,40 +510,47 @@ def _prompt_databricks_url(indent: str) -> str:
     if not http_path.startswith("/"):
         http_path = "/" + http_path
     token = getpass(f"{indent}Personal Access Token: ")
-    catalog = prompt(f"{indent}Catalog (optional)", default="hive_metastore")
-    schema = prompt(f"{indent}Schema (optional)", default="default")
+    catalog = prompt(f"{indent}Catalog (optional)", default="hive_metastore").strip()
+    schema = prompt(f"{indent}Schema (optional)", default="default").strip()
     return (
         f"databricks://token:{quote_plus(token)}@{host}"
-        f"?http_path={http_path}&catalog={catalog}&schema={schema}"
+        f"?http_path={quote_plus(http_path)}&catalog={quote_plus(catalog)}&schema={quote_plus(schema)}"
     )
 
 
 def _prompt_clickhouse_url(indent: str) -> str:
-    host = prompt(f"{indent}Host", default="localhost")
-    port = prompt(f"{indent}Port (Native=9000, HTTP=8123)", default="9000")
-    user = prompt(f"{indent}Username", default="default")
+    host = prompt(f"{indent}Host", default="localhost").strip()
+    port = prompt(f"{indent}Port (Native=9000, HTTP=8123)", default="9000").strip()
+    user = prompt(f"{indent}Username", default="default").strip()
     password = getpass(f"{indent}Password: ")
-    database = prompt(f"{indent}Database", default="default")
-    return f"clickhouse+native://{user}:{quote_plus(password)}@{host}:{port}/{database}"
+    database = prompt(f"{indent}Database", default="default").strip()
+    driver = "connect" if port in ("8123", "8443") else "native"
+    auth = f"{quote_plus(user)}:{quote_plus(password)}" if password else quote_plus(user)
+    return f"clickhouse+{driver}://{auth}@{host}:{port}/{quote_plus(database)}"
 
 
 def _prompt_standard_db_url(db_type: str, indent: str) -> str:
     info(f"Configuring {db_type.upper()} connection...")
-    db_user = prompt(f"{indent}Database username")
+    db_user = prompt(f"{indent}Database username").strip()
     while True:
         db_password = getpass(f"{indent}Database password: ")
         if db_password or confirm(f"{indent}Empty password – is this correct?"):
             break
-    db_host = prompt(f"{indent}Database host", default="localhost")
+    db_host = prompt(f"{indent}Database host", default="localhost").strip()
     db_port = prompt(
         f"{indent}Database port",
         default=_DB_DEFAULT_PORTS.get(db_type, 5432),
         expected_type=int,
         validate=lambda p: 1 <= p <= 65535,
     )
-    db_name = prompt(f"{indent}Database name")
-    scheme = {"redshift": "redshift+psycopg2", "mssql": "mssql+pymssql"}.get(db_type, db_type)
-    return f"{scheme}://{db_user}:{quote_plus(db_password)}@{db_host}:{db_port}/{db_name}"
+    db_name = prompt(f"{indent}Database name").strip()
+    scheme = {
+        "redshift": "redshift+psycopg2",
+        "mssql": "mssql+pymssql",
+        "sqlserver": "mssql+pymssql",
+    }.get(db_type, db_type)
+    auth = f"{quote_plus(db_user)}:{quote_plus(db_password)}" if db_password else quote_plus(db_user)
+    return f"{scheme}://{auth}@{db_host}:{db_port}/{quote_plus(db_name)}"
 
 
 _DB_URL_PROMPT_BUILDERS: Dict[str, Callable[[str], str]] = {
@@ -579,9 +607,8 @@ def configure_database_interactive() -> str:
     space()
     db_url = _prompt_for_database_url()
     try:
-        url_obj = make_url(db_url)
-        masked_url = str(url_obj._replace(password="********")) if url_obj.password else db_url
-        info(f"Database URL: {masked_url}")
+        from teshq.core.connection import mask_database_url
+        info(f"Database URL: {mask_database_url(db_url)}")
     except Exception:
         info("Database URL configured successfully.")
     return db_url
@@ -755,12 +782,16 @@ def _build_db_url_from_flags(
         raise typer.Exit(1)
 
     password = db_password_opt if db_password_opt else getpass("Database password: ")
-    host = db_host_opt or "localhost"
+    host = (db_host_opt or "localhost").strip()
     port = db_port_opt or _DB_DEFAULT_PORTS.get(db_type, 5432)
-    scheme = {"redshift": "redshift+psycopg2", "mssql": "mssql+pymssql", "postgres": "postgresql"}.get(
-        db_type, db_type
-    )
-    return f"{scheme}://{db_user_opt}:{quote_plus(password)}@{host}:{port}/{db_name_opt}"
+    scheme = {
+        "redshift": "redshift+psycopg2",
+        "mssql": "mssql+pymssql",
+        "sqlserver": "mssql+pymssql",
+        "postgres": "postgresql",
+    }.get(db_type, db_type)
+    auth = f"{quote_plus(db_user_opt.strip())}:{quote_plus(password)}" if password else quote_plus(db_user_opt.strip())
+    return f"{scheme}://{auth}@{host}:{port}/{quote_plus(db_name_opt.strip())}"
 
 
 def _resolve_db_updates(

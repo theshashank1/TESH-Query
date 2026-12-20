@@ -35,6 +35,7 @@ from teshq.core.sql_normalizer import normalize_sql
 from teshq.core.sql_validator import validate_sql
 from teshq.core.token_counter import DEFAULT_TOKEN_THRESHOLD, exceeds_threshold
 from teshq.telemetry.events import track_query_event
+from teshq.config import paths as _config_paths
 from teshq.config.loader import get_database_url, get_llm_config
 from teshq.config.paths import SCHEMA_DIR
 from teshq.utils.logging import logger
@@ -42,6 +43,30 @@ from teshq.core.retry import RetryConfig, calculate_delay, is_retryable
 from teshq.core.validation import ValidationError
 from teshq.core.inference import InferenceRuntime, InferenceConfig
 from teshq.core.llm_client import LLMClient
+
+_INITIAL_SCHEMA_DIR = SCHEMA_DIR
+
+
+def _active_schema_dir() -> Path:
+    """Resolve schema directory dynamically while honoring module or paths monkeypatches."""
+    return SCHEMA_DIR if SCHEMA_DIR != _INITIAL_SCHEMA_DIR else _config_paths.SCHEMA_DIR
+
+
+def _local_db_file_mtime(db_url: str) -> Optional[float]:
+    """Return filesystem mtime for file-backed SQLite/DuckDB URLs, or None."""
+    if not db_url or ":///" not in db_url:
+        return None
+    scheme, rest = db_url.split(":///", 1)
+    backend = scheme.split("+", 1)[0].lower()
+    if backend not in ("sqlite", "duckdb"):
+        return None
+    raw_path = rest.split("?", 1)[0]
+    if not raw_path or raw_path == ":memory:":
+        return None
+    try:
+        return os.path.getmtime(raw_path)
+    except OSError:
+        return None
 
 
 @dataclass
@@ -338,31 +363,46 @@ class TeshEngine:
         return self._get_schema_graph_for_connection(conn_name, self._db_url)
 
     @staticmethod
+    def _is_fresh_schema_cache(candidate: Path, db_mtime: Optional[float]) -> Optional[Dict[str, Any]]:
+        """Return cached schema dict if valid, fresh, non-empty, and newer than local DB."""
+        if not candidate.exists():
+            return None
+        cache_mtime = os.path.getmtime(candidate)
+        if time.time() - cache_mtime >= 86400:
+            return None
+        if db_mtime is not None and db_mtime > cache_mtime:
+            return None
+        try:
+            with open(candidate, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except Exception as exc:
+            logger.warning("Failed to load schema cache, falling back to introspection", error=str(exc))
+            return None
+        return payload if isinstance(payload, dict) and payload.get("tables") else None
+
+    @staticmethod
     def _load_schema_cache_candidates(conn_name: str, db_url: str) -> Tuple[Path, Optional[Dict[str, Any]]]:
         """Compute schema cache path and load a fresh (<24h) cached payload if available."""
+        schema_dir = _active_schema_dir()
         db_hash = hashlib.md5(db_url.encode()).hexdigest()
-        cache_file = SCHEMA_DIR / f"schema_cache_{conn_name}_{db_hash}.json"
-        legacy_cache_file = SCHEMA_DIR / f"schema_cache_{db_hash}.json"
-        candidates = (cache_file, legacy_cache_file if conn_name == "default" else None)
+        cache_file = schema_dir / f"schema_cache_{conn_name}_{db_hash}.json"
+        legacy_cache_file = schema_dir / f"schema_cache_{db_hash}.json"
+        db_mtime = _local_db_file_mtime(db_url)
 
-        for candidate in candidates:
-            if not candidate or not candidate.exists():
+        for candidate in (cache_file, legacy_cache_file if conn_name == "default" else None):
+            if not candidate:
                 continue
-            if time.time() - os.path.getmtime(candidate) >= 86400:
-                continue
-            try:
+            cached = TeshEngine._is_fresh_schema_cache(candidate, db_mtime)
+            if cached is not None:
                 logger.debug("Loading schema from disk cache", cache_file=str(candidate))
-                with open(candidate, "r", encoding="utf-8") as fh:
-                    return cache_file, json.load(fh)
-            except Exception as exc:
-                logger.warning("Failed to load schema cache, falling back to introspection", error=str(exc))
+                return cache_file, cached
         return cache_file, None
 
     @staticmethod
     def _write_schema_cache_file(cache_file: Path, schema_info: Dict[str, Any]) -> None:
         """Persist introspected schema JSON atomically with restricted file permissions."""
         try:
-            SCHEMA_DIR.mkdir(parents=True, exist_ok=True)
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
             temp_cache_file = cache_file.with_name(f".{cache_file.name}.tmp.{os.getpid()}")
             with open(temp_cache_file, "w", encoding="utf-8") as fh:
                 json.dump(schema_info, fh)
@@ -396,7 +436,8 @@ class TeshEngine:
                 detail=str(exc),
             ) from exc
 
-        self._write_schema_cache_file(cache_file, schema_info)
+        if schema_info.get("tables"):
+            self._write_schema_cache_file(cache_file, schema_info)
         graph = SchemaGraph.from_introspected(schema_info)
         self._schema_graphs[cache_key] = graph
         return graph

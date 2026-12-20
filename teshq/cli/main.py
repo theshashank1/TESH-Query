@@ -156,8 +156,10 @@ def _callback(
     ),
 ):
     """TESH-Query CLI — autonomous natural language to SQL."""
+    from dotenv import load_dotenv
     from teshq.utils.logging import configure_global_logger
 
+    load_dotenv()
     configure_global_logger(enable_cli_output=verbose)
 
     if version:

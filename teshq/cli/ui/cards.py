@@ -17,8 +17,8 @@ from rich.text import Text
 from teshq.cli.ui.theme import (
     Colors,
     Icons,
+    OPENCODE_LEFT_BOX,
     Spacing,
-    ROUNDED_BOX,
     console,
     err_console,
     latency_color,
@@ -46,12 +46,14 @@ def render_sql_card(
     syntax = Syntax(
         clean_sql,
         "sql",
-        theme="nord",
+        theme="monokai",
         line_numbers=clean_sql.count("\n") > 4,
         word_wrap=True,
         padding=(0, 1),
-        background_color="default",
+        background_color=Colors.BG_BASE,
     )
+
+    from rich.markup import escape as _escape_markup
 
     dialect_label = dialect.upper()
 
@@ -59,8 +61,8 @@ def render_sql_card(
     subtitle = None
     if parameters:
         param_strs = [
-            f"[{Colors.TEXT_MUTED}]{k}[/{Colors.TEXT_MUTED}]="
-            f"[{Colors.PRIMARY_HOVER}]{repr(v)}[/{Colors.PRIMARY_HOVER}]"
+            f"[{Colors.TEXT_MUTED}]{_escape_markup(str(k))}[/{Colors.TEXT_MUTED}]="
+            f"[{Colors.PRIMARY_HOVER}]{_escape_markup(repr(v))}[/{Colors.PRIMARY_HOVER}]"
             for k, v in parameters.items()
         ]
         subtitle = (
@@ -70,16 +72,17 @@ def render_sql_card(
 
     return Panel(
         syntax,
-        title=f"[{Colors.TEXT_TERTIARY}]{title}[/{Colors.TEXT_TERTIARY}]",
+        title=f"[bold {Colors.AI_ACCENT}]{_escape_markup(str(title))}[/bold {Colors.AI_ACCENT}]",
         title_align="left",
         subtitle=(
-            f"[{Colors.TEXT_MUTED}]{dialect_label}[/{Colors.TEXT_MUTED}]"
+            f"[{Colors.TEXT_MUTED}]{_escape_markup(dialect_label)}[/{Colors.TEXT_MUTED}]"
             if not subtitle
-            else f"{subtitle}  [{Colors.TEXT_MUTED}]{dialect_label}[/{Colors.TEXT_MUTED}]"
+            else f"{subtitle}  [{Colors.TEXT_MUTED}]{_escape_markup(dialect_label)}[/{Colors.TEXT_MUTED}]"
         ),
         subtitle_align="right",
-        border_style=Colors.BORDER_SUBTLE,
-        box=ROUNDED_BOX,
+        border_style=Colors.AI_ACCENT,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     )
 
@@ -296,12 +299,15 @@ def render_error_card(
         if tb and "NoneType: None" not in tb:
             content.append(f"\n\n  Traceback:\n{tb}", style=f"dim {Colors.TEXT_MUTED}")
 
+    from rich.markup import escape as _escape_markup
+
     return Panel(
         content,
-        title=f"[bold {Colors.ERROR}]{context} Error[/bold {Colors.ERROR}]",
+        title=f"[bold {Colors.ERROR}]{_escape_markup(str(context))} Error[/bold {Colors.ERROR}]",
         title_align="left",
         border_style=Colors.ERROR,
-        box=ROUNDED_BOX,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     )
 
@@ -337,7 +343,8 @@ def print_success_card(
 
     console.print(Panel(
         content,
-        border_style=Colors.SUCCESS_DIM,
-        box=ROUNDED_BOX,
+        border_style=Colors.SUCCESS,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     ))

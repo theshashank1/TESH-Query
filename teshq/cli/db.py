@@ -101,6 +101,7 @@ def _resolve_introspect_target(
 def _render_introspection_tables(tables: Dict[str, Any], connection_name: Optional[str] = None) -> None:
     """Render a compact summary table of introspected database tables."""
     from rich.table import Table
+    from rich.text import Text
 
     max_rows = 25
     table = Table(
@@ -122,7 +123,7 @@ def _render_introspection_tables(tables: Dict[str, Any], connection_name: Option
         row_val = meta.get("row_count", "Unknown")
         row_str = f"{row_val:,}" if isinstance(row_val, int) else str(row_val)
         table.add_row(
-            name,
+            Text(str(name)),
             str(len(meta.get("columns", []))),
             str(len(meta.get("primary_keys", []))),
             str(len(meta.get("foreign_keys", []))),
@@ -155,10 +156,12 @@ def _render_introspection_summary(
     dialect = result.get("dialect", str(detect_dialect(target_url)))
     display_url, _, _ = _format_target_status(target_url)
 
+    from rich.markup import escape as _escape_markup
+
     console.print(
         f"  [{Colors.TEXT_TERTIARY}]Target:[/{Colors.TEXT_TERTIARY}]  "
-        f"[{Colors.TEXT_PRIMARY}]{display_url}[/{Colors.TEXT_PRIMARY}] "
-        f"[dim]({dialect} via {source_label})[/dim]"
+        f"[{Colors.TEXT_PRIMARY}]{_escape_markup(str(display_url))}[/{Colors.TEXT_PRIMARY}] "
+        f"[dim]({_escape_markup(str(dialect))} via {_escape_markup(str(source_label))})[/dim]"
     )
 
     if not tables:
@@ -181,8 +184,8 @@ def _render_introspection_summary(
     if implicit_rels:
         console.print(f"\n  [{Colors.TEXT_TERTIARY}]Implicit Relationships:[/{Colors.TEXT_TERTIARY}]")
         for rel in implicit_rels[:15]:
-            src = f"{rel.get('from_table', '')}.{rel.get('from_column', '')}"
-            dst = f"{rel.get('to_table', '')}.{rel.get('to_column', '')}"
+            src = _escape_markup(f"{rel.get('from_table', '')}.{rel.get('from_column', '')}")
+            dst = _escape_markup(f"{rel.get('to_table', '')}.{rel.get('to_column', '')}")
             console.print(f"    [{Colors.AI_ACCENT}]{Icons.link()}[/{Colors.AI_ACCENT}] {src} ➔ {dst}")
         if len(implicit_rels) > 15:
             console.print(f"    [{Colors.TEXT_MUTED}]... and {len(implicit_rels) - 15} more[/{Colors.TEXT_MUTED}]")
@@ -718,7 +721,7 @@ def _build_preview_query(table_name: str, limit: int, db_url: str) -> str:
         raise ValueError("Preview limit must be at least 1.")
 
     clean_name = table_name.strip()
-    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}$")
+    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*){0,2}$")
     if not ident_re.match(clean_name):
         raise ValueError(
             f"Invalid table identifier '{table_name}'. "
@@ -726,12 +729,26 @@ def _build_preview_query(table_name: str, limit: int, db_url: str) -> str:
         )
 
     dialect = detect_dialect(db_url or "")
+    target_ident = _quote_preview_target(clean_name, dialect)
     row_limit = int(limit)
     if dialect == SQLDialect.MSSQL:
-        return f"SELECT TOP {row_limit} * FROM {clean_name}"
+        return f"SELECT TOP {row_limit} * FROM {target_ident}"
     if dialect == SQLDialect.ORACLE:
-        return f"SELECT * FROM {clean_name} FETCH FIRST {row_limit} ROWS ONLY"
-    return f"SELECT * FROM {clean_name} LIMIT {row_limit}"
+        return f"SELECT * FROM {target_ident} FETCH FIRST {row_limit} ROWS ONLY"
+    return f"SELECT * FROM {target_ident} LIMIT {row_limit}"
+
+
+def _quote_preview_target(clean_name: str, dialect: Any) -> str:
+    """Quote hyphenated table/catalog/project segments per dialect while leaving plain names tidy."""
+    if "-" not in clean_name:
+        return clean_name
+    from teshq.core.dialect import SQLDialect
+
+    if dialect in (SQLDialect.BIGQUERY, SQLDialect.DATABRICKS, SQLDialect.MYSQL):
+        return ".".join(f"`{part}`" if "-" in part else part for part in clean_name.split("."))
+    if dialect == SQLDialect.MSSQL:
+        return ".".join(f"[{part}]" if "-" in part else part for part in clean_name.split("."))
+    return ".".join(f'"{part}"' if "-" in part else part for part in clean_name.split("."))
 
 
 @app.command(name="preview", help="Preview sample rows from any table.")
@@ -887,6 +904,7 @@ def add_connection_cmd(
 @conn_app.command(name="list", help="List all configured named connections.")
 def list_connections_cmd():
     from rich.table import Table
+    from rich.text import Text
 
     conns = connection_manager.list_connections()
     if not conns:
@@ -911,7 +929,7 @@ def list_connections_cmd():
         dialect_name = c.get("dialect", "unknown")
         if hasattr(dialect_name, "value"):
             dialect_name = dialect_name.value
-        table.add_row(c["name"], str(dialect_name), masked, is_def, desc)
+        table.add_row(Text(str(c["name"])), Text(str(dialect_name)), Text(str(masked)), is_def, Text(str(desc)))
 
     console.print(table)
 
@@ -945,6 +963,7 @@ def test_connection_cmd(
         return
 
     from rich.table import Table
+    from rich.text import Text
 
     conns = connection_manager.list_connections()
     if not conns:
@@ -973,7 +992,7 @@ def test_connection_cmd(
             else f"[bold {Colors.ERROR}]● Failed[/bold {Colors.ERROR}]"
         )
         dialect_str = getattr(c.get("dialect"), "value", c.get("dialect", "unknown"))
-        table.add_row(cname, str(dialect_str), badge, str(msg))
+        table.add_row(Text(str(cname)), Text(str(dialect_str)), badge, Text(str(msg)))
 
     console.print(table)
     if failures:

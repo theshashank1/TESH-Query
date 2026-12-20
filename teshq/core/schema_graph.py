@@ -11,7 +11,10 @@ from typing import Any, Dict, List, Optional, Set
 
 from pydantic import BaseModel
 
-_TABLE_DEF_RE = re.compile(r"TABLE\s+([a-zA-Z0-9_.]+)\s*\((.*)\)", re.IGNORECASE)
+_TABLE_DEF_RE = re.compile(
+    r"TABLE\s+([`\"\[]?[a-zA-Z0-9_.\-]+[`\"\]]?(?:\.[`\"\[]?[a-zA-Z0-9_.\-]+[`\"\]]?){0,2})\s*\((.*)\)",
+    re.IGNORECASE,
+)
 
 
 def split_schema_cols(cols_str: str) -> List[str]:
@@ -163,7 +166,7 @@ class SchemaGraph(BaseModel):
             if line.upper().startswith("TABLE "):
                 m = _TABLE_DEF_RE.match(line)
                 if m:
-                    tbl_name = m.group(1)
+                    tbl_name = m.group(1).replace("`", "").replace('"', "").replace("[", "").replace("]", "")
                     cols_blob = m.group(2).strip()
                     cols = split_schema_cols(cols_blob) if cols_blob else []
                     tables[tbl_name] = cols

@@ -39,6 +39,8 @@ _PKG_IMPORT_NAMES = {
     "databricks-sqlalchemy": "databricks.sqlalchemy",
     "sqlalchemy-trino": "sqlalchemy_trino",
     "presto-python-client": "prestodb",
+    "redshift-connector": "redshift_connector",
+    "clickhouse-driver": "clickhouse_driver",
 }
 
 
@@ -47,7 +49,9 @@ _ALT_DRIVER_IMPORTS = {
     "oracledb": ("cx_Oracle",),
     "cx_Oracle": ("oracledb",),
     "psycopg": ("psycopg2",),
-    "psycopg2-binary": ("psycopg",),
+    "psycopg2-binary": ("psycopg", "redshift_connector"),
+    "pymssql": ("pyodbc",),
+    "clickhouse-connect": ("clickhouse_driver",),
 }
 
 
@@ -447,12 +451,15 @@ class SnowflakeConnector(DatabaseConnector):
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
         from sqlalchemy.pool import NullPool
+        timeout = config.get("connect_timeout", 10)
         return {
             "poolclass": NullPool,
             "echo": config.get("echo", False),
             "connect_args": {
                 "client_session_keep_alive": True,
-            }
+                "login_timeout": timeout,
+                "network_timeout": max(timeout, 30),
+            },
         }
 
     def test_connection_query(self) -> str:
@@ -479,11 +486,13 @@ class DuckDBConnector(DatabaseConnector):
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
         from sqlalchemy.pool import NullPool
+        lowered = (url or "").lower()
         args: Dict[str, Any] = {
             "poolclass": NullPool,
             "echo": config.get("echo", False),
         }
-        if ":memory:" not in (url or "").lower():
+        is_motherduck = "md:" in lowered or "motherduck" in lowered
+        if ":memory:" not in lowered and not is_motherduck:
             args["connect_args"] = {"read_only": True}
         return args
 
@@ -511,11 +520,21 @@ class ClickHouseConnector(DatabaseConnector):
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
         from sqlalchemy.pool import QueuePool
+        timeout = config.get("connect_timeout", 10)
+        lowered = (url or "").lower()
+        if "+connect" in lowered or "+http" in lowered:
+            connect_args: Dict[str, Any] = {
+                "connect_timeout": timeout,
+                "settings": {"readonly": 1},
+            }
+        else:
+            connect_args = {"connect_timeout": timeout}
         return {
             "poolclass": QueuePool,
             "pool_size": config.get("pool_size", 5),
             "pool_timeout": config.get("pool_timeout", 30),
             "echo": config.get("echo", False),
+            "connect_args": connect_args,
         }
 
     def test_connection_query(self) -> str:
@@ -532,7 +551,18 @@ class ClickHouseConnector(DatabaseConnector):
 
     def normalize_url(self, url: str) -> str:
         if url.startswith("clickhouse://"):
-            url = url.replace("clickhouse://", "clickhouse+native://", 1)
+            try:
+                port = make_url(url).port
+            except Exception:
+                port = None
+            is_http_port = port in (8123, 8443)
+            prefer_connect = is_http_port or (
+                port != 9000
+                and _is_package_available("clickhouse_connect")
+                and not _is_package_available("clickhouse_driver")
+            )
+            driver = "connect" if prefer_connect else "native"
+            url = url.replace("clickhouse://", f"clickhouse+{driver}://", 1)
         return url
 
     def get_required_packages(self) -> List[str]:
@@ -572,7 +602,12 @@ class RedshiftConnector(DatabaseConnector):
 
     def normalize_url(self, url: str) -> str:
         if url.startswith("redshift://"):
-            url = url.replace("redshift://", "redshift+psycopg2://", 1)
+            driver = (
+                "redshift_connector"
+                if not _is_package_available("psycopg2") and _is_package_available("redshift_connector")
+                else "psycopg2"
+            )
+            url = url.replace("redshift://", f"redshift+{driver}://", 1)
         return url
 
     def get_required_packages(self) -> List[str]:
@@ -587,8 +622,13 @@ class DatabricksConnector(DatabaseConnector):
         return {
             "poolclass": QueuePool,
             "pool_size": config.get("pool_size", 5),
+            "pool_timeout": config.get("pool_timeout", 30),
+            "pool_recycle": config.get("pool_recycle", 1800),
             "pool_pre_ping": config.get("pool_pre_ping", True),
             "echo": config.get("echo", False),
+            "connect_args": {
+                "_socket_timeout": config.get("connect_timeout", 30),
+            },
         }
 
     def test_connection_query(self) -> str:
@@ -614,6 +654,11 @@ class MSSQLConnector(DatabaseConnector):
     """Microsoft SQL Server connector (via pymssql)."""
 
     def get_engine_args(self, url: str, config: Dict[str, Any]) -> Dict[str, Any]:
+        timeout = config.get("connect_timeout", 10)
+        if "+pyodbc" in (url or "").lower():
+            connect_args: Dict[str, Any] = {"timeout": timeout}
+        else:
+            connect_args = {"login_timeout": timeout, "timeout": config.get("query_timeout", 300)}
         return {
             "poolclass": QueuePool,
             "pool_size": config.get("pool_size", 10),
@@ -621,6 +666,7 @@ class MSSQLConnector(DatabaseConnector):
             "pool_timeout": config.get("pool_timeout", 30),
             "pool_pre_ping": config.get("pool_pre_ping", True),
             "echo": config.get("echo", False),
+            "connect_args": connect_args,
         }
 
     def test_connection_query(self) -> str:
@@ -636,11 +682,16 @@ class MSSQLConnector(DatabaseConnector):
         }
 
     def normalize_url(self, url: str) -> str:
-        """Ensure proper MSSQL URL format (default to pymssql if no driver specified)."""
+        """Ensure proper MSSQL URL format (prefer pymssql, falling back to pyodbc if installed)."""
+        driver = (
+            "pyodbc"
+            if not _is_package_available("pymssql") and _is_package_available("pyodbc")
+            else "pymssql"
+        )
         if url.startswith("mssql://"):
-            url = url.replace("mssql://", "mssql+pymssql://", 1)
+            url = url.replace("mssql://", f"mssql+{driver}://", 1)
         elif url.startswith("sqlserver://"):
-            url = url.replace("sqlserver://", "mssql+pymssql://", 1)
+            url = url.replace("sqlserver://", f"mssql+{driver}://", 1)
         return url
 
     def get_required_packages(self) -> List[str]:
@@ -659,6 +710,9 @@ class TrinoConnector(DatabaseConnector):
             "pool_timeout": config.get("pool_timeout", 30),
             "pool_pre_ping": config.get("pool_pre_ping", True),
             "echo": config.get("echo", False),
+            "connect_args": {
+                "request_timeout": config.get("connect_timeout", 30),
+            },
         }
 
     def test_connection_query(self) -> str:
@@ -825,7 +879,22 @@ def _register_deltalake_arrow_dataset(dbapi_con: Any, tbl_name: str, tbl_path: s
     return False
 
 
-def _mount_delta_table(dbapi_con: Any, tbl_name: str, tbl_path: str, has_delta_ext: bool) -> None:
+def _parse_storage_lake_path(url: str, prefixes: Tuple[str, ...]) -> str:
+    """Extract filesystem or cloud path from a lakehouse URI without corrupting ./ or Windows drives."""
+    raw = url
+    for prefix in prefixes:
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            if prefix.endswith("///"):
+                is_rel = raw.startswith(("./", "../"))
+                is_win_drive = len(raw) >= 2 and raw[1] == ":"
+                if raw and not raw.startswith("/") and not is_rel and not is_win_drive:
+                    raw = "/" + raw
+            break
+    return raw
+
+
+def _mount_delta_table(dbapi_con: Any, tbl_name: str, tbl_path: str, has_delta_ext: bool) -> bool:
     """Mount a Delta table into DuckDB using delta_scan, deltalake Python API, or read_parquet fallback."""
     quoted_tbl = f'"{tbl_name.replace(chr(34), chr(34) * 2)}"'
     escaped_path = str(tbl_path).replace("'", "''")
@@ -833,18 +902,20 @@ def _mount_delta_table(dbapi_con: Any, tbl_name: str, tbl_path: str, has_delta_e
     if has_delta_ext:
         try:
             dbapi_con.execute(f"CREATE OR REPLACE VIEW {quoted_tbl} AS SELECT * FROM delta_scan('{escaped_path}')")
-            return
+            return True
         except Exception:
             pass
 
     if _register_deltalake_arrow_dataset(dbapi_con, tbl_name, tbl_path):
-        return
+        return True
 
     try:
         p_glob = os.path.join(tbl_path, "*.parquet").replace("'", "''")
         dbapi_con.execute(f"CREATE OR REPLACE VIEW {quoted_tbl} AS SELECT * FROM read_parquet('{p_glob}')")
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not mount Delta table '{tbl_name}' from {tbl_path}: {exc}")
+        return False
 
 
 class DeltaLakeConnector(DatabaseConnector):
@@ -882,14 +953,7 @@ class DeltaLakeConnector(DatabaseConnector):
 
     @staticmethod
     def _parse_lake_path(url: str) -> str:
-        raw = url
-        for prefix in ("deltalake:///", "delta:///", "deltalake://", "delta://"):
-            if raw.startswith(prefix):
-                raw = raw[len(prefix):]
-                if prefix.endswith("///") and not raw.startswith("/"):
-                    raw = "/" + raw
-                break
-        return raw
+        return _parse_storage_lake_path(url, ("deltalake:///", "delta:///", "deltalake://", "delta://"))
 
     def create_custom_engine(
         self,
@@ -902,7 +966,7 @@ class DeltaLakeConnector(DatabaseConnector):
         raw_path = self._parse_lake_path(url)
         is_cloud = raw_path.startswith(("s3://", "gcs://", "http://", "https://", "abfss://", "azure://"))
         delta_tables = _discover_delta_tables(raw_path, is_cloud)
-        eng = _sqla_create_engine("duckdb:///:memory:", echo=config.get("echo", False))
+        eng = _sqla_create_engine("duckdb:///:memory:", poolclass=StaticPool, echo=config.get("echo", False))
 
         @event.listens_for(eng, "connect")
         def _setup_delta(dbapi_con, rec):
@@ -952,14 +1016,7 @@ class LakehouseConnector(DatabaseConnector):
 
     @staticmethod
     def _parse_path(url: str) -> str:
-        raw = url
-        for prefix in ("lakehouse:///", "parquet:///", "lakehouse://", "parquet://"):
-            if raw.startswith(prefix):
-                raw = raw[len(prefix):]
-                if prefix.endswith("///") and not raw.startswith("/"):
-                    raw = "/" + raw
-                break
-        return raw
+        return _parse_storage_lake_path(url, ("lakehouse:///", "parquet:///", "lakehouse://", "parquet://"))
 
     def create_custom_engine(
         self,
@@ -972,7 +1029,7 @@ class LakehouseConnector(DatabaseConnector):
         raw_path = self._parse_path(url)
         is_cloud = raw_path.startswith(("s3://", "gcs://", "http://", "https://", "abfss://"))
         parquet_tables = _discover_parquet_tables(raw_path, is_cloud)
-        eng = _sqla_create_engine("duckdb:///:memory:", echo=config.get("echo", False))
+        eng = _sqla_create_engine("duckdb:///:memory:", poolclass=StaticPool, echo=config.get("echo", False))
 
         @event.listens_for(eng, "connect")
         def _setup_parquet(dbapi_con, rec):
@@ -1231,6 +1288,10 @@ class UnifiedDatabaseConnector:
                 return conn.execute(text(sql)).fetchone()
             except Exception as exc:
                 last_exc = exc
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
         if last_exc is not None:
             raise last_exc
         return None

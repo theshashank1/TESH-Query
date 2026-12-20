@@ -76,7 +76,7 @@ def render_command_list(
     for cmd, desc in items:
         if filter_query and not fuzzy_match(filter_query, f"{cmd} {desc}"):
             continue
-        table.add_row(cmd, desc)
+        table.add_row(Text(str(cmd)), Text(str(desc)))
 
     return table
 

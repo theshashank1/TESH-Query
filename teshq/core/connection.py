@@ -521,6 +521,23 @@ class ConnectionManager:
 
         return SQLQuery(query=query).is_read_only()
 
+    @staticmethod
+    def _escape_nonbind_colons(query: str, parameters: Optional[Dict[str, Any]]) -> str:
+        """Escape Snowflake VARIANT/array-slice colons (e.g. `]:key`, `[:3]`) absent from *parameters*."""
+        if not query or ":" not in query:
+            return query
+        param_keys = set((parameters or {}).keys())
+
+        def _repl_slice(m: re.Match) -> str:
+            return f"{m.group(1)}\\:{m.group(2)}"
+
+        def _repl_variant(m: re.Match) -> str:
+            key = m.group(2)
+            return m.group(0) if key in param_keys else f"{m.group(1)}\\:{key}"
+
+        out = re.sub(r"(\[|\():(\d+)", _repl_slice, query)
+        return re.sub(r"(\]|\))\s*:([A-Za-z_][A-Za-z0-9_]*)", _repl_variant, out)
+
     def execute_query_with_timeout(
         self,
         database_url_or_name: str,
@@ -537,9 +554,10 @@ class ConnectionManager:
 
         def _execute():
             start_time = time.time()
+            safe_query = self._escape_nonbind_colons(query, parameters)
             with self.get_connection(target_url, target_engine_name) as conn:
                 try:
-                    result = conn.execute(text(query), parameters or {})
+                    result = conn.execute(text(safe_query), parameters or {})
                     if result.returns_rows:
                         rows = result.fetchall()
                         columns = list(result.keys())

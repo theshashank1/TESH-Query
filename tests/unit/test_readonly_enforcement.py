@@ -564,3 +564,67 @@ class TestMultiDialectReadOnlyEnforcement:
             assert getattr(eng, "_readonly_enforced", False) is True
         finally:
             eng.dispose()
+
+    def test_pymysql_callable_autocommit_cockroach_and_prelocked_clickhouse(self):
+        class _PyMySQLStyleConn:
+            def __init__(self, autocommit_mode: bool = False):
+                self.autocommit_mode = autocommit_mode
+                self.executed = []
+                self.commits = 0
+                self.closed = False
+
+            def autocommit(self, enabled: bool) -> None:
+                self.autocommit_mode = enabled
+
+            def cursor(self):
+                outer = self
+
+                class _Cur:
+                    def execute(self, sql):
+                        outer.executed.append(sql)
+                        self._sql = sql
+
+                    def fetchone(self):
+                        return (1,) if "transaction_read_only" in self._sql else None
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        pym_conn = _PyMySQLStyleConn(autocommit_mode=False)
+        enforce_dbapi_connection_readonly(pym_conn, "mysql", is_begin=False)
+        assert pym_conn.commits >= 1
+        enforce_dbapi_connection_readonly(pym_conn, "mysql", is_begin=True)
+        assert "SET TRANSACTION READ ONLY" in pym_conn.executed
+
+        ch_ro = _RecordingDBAPIConn(
+            responses={
+                "SET readonly = 1": RuntimeError("DB::Exception: Cannot modify 'readonly' setting in readonly mode"),
+                "SELECT value FROM system.settings WHERE name = 'readonly'": "1",
+            }
+        )
+        enforce_dbapi_connection_readonly(ch_ro, "clickhouse")
+        assert not ch_ro.closed
+
+        crdb = _RecordingDBAPIConn(
+            responses={
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY": RuntimeError(
+                    "unimplemented: SET SESSION CHARACTERISTICS is not supported"
+                ),
+                "SHOW transaction_read_only": "on",
+            }
+        )
+        enforce_dbapi_connection_readonly(crdb, "postgresql")
+        assert "SET default_transaction_read_only = on" in crdb.executed
+        assert crdb.rolled_back >= 1
+        assert not crdb.closed
