@@ -802,6 +802,9 @@ class TestMultiDatabaseCLICommands:
             "- id: 1\n  question: Show all regions.\n  reference_sql: SELECT region_id, region_name FROM regions;\n",
             encoding="utf-8",
         )
+        monkeypatch.setenv("LLM_PROVIDER", "google")
+        monkeypatch.setenv("GEMINI_API_KEY", "AIza" + ("A" * 35))
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.0-flash-lite")
 
         try:
             connection_manager.add_connection("alpha", u1, is_default=True)
