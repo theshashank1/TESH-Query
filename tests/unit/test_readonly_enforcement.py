@@ -180,8 +180,10 @@ class TestSQLiteEngineAndDriverReadOnly:
             raw = engine.raw_connection()
             try:
                 cur = raw.cursor()
-                # Skip multi-statement SQL since pysqlite itself raises ProgrammingError, still verify refusal
-                with pytest.raises((sqlite3.DatabaseError, sqlite3.OperationalError, sqlite3.ProgrammingError)):
+                # Multi-statement SQL raises sqlite3.Warning on Python 3.10 and ProgrammingError on 3.11+
+                with pytest.raises(
+                    (sqlite3.DatabaseError, sqlite3.OperationalError, sqlite3.ProgrammingError, sqlite3.Warning)
+                ):
                     cur.execute(write_sql)
             finally:
                 raw.close()
@@ -286,10 +288,11 @@ class TestConnectionPoolAndFailClosedSecurity:
                 assert conn.execute(text("SELECT 1")).scalar() == 1
 
             # Simulate someone disabling query_only outside SQLAlchemy before next checkout
+            # (use a permissive callable rather than None because Python 3.10 treats None as non-callable)
             raw = pool_engine.raw_connection()
             rec = raw._connection_record
             inner = raw.driver_connection
-            inner.set_authorizer(None)
+            inner.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
             inner.execute("PRAGMA query_only = OFF")
             raw.close()
 
