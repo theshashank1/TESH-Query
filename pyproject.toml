@@ -29,7 +29,7 @@ classifiers = [
 # Core runtime dependencies — intentionally broad upper bounds so the package
 # installs cleanly in modern environments while still receiving security fixes.
 dependencies = [
-    "SQLAlchemy>=2.0,<3.0",
+    "SQLAlchemy>=2.0.36,<2.1",
     "python-dotenv>=1.0",
     # PostgreSQL: NOT a hard dep — install the 'postgres' extra or set it up separately.
     # psycopg2-binary has no Python 3.13+ wheel yet; asyncpg is the recommended alternative.
@@ -59,6 +59,7 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=4.0",
     "pytest-asyncio>=1.0",
+    "pyarrow>=14.0",
     "autopep8>=2.0",
     "pre-commit>=3.0",
     "flake8>=6.0",
@@ -68,32 +69,30 @@ dev = [
 ]
 
 # Database drivers that are supported but not installed by default.
-# SQLite: builtin to Python (no extra package).
-# PostgreSQL: psycopg2-binary is included in core dependencies above.
+# SQLite: built into Python (no extra package).
 
-# PostgreSQL via pure-Python driver (no pg_config / system packages needed)
-# Works on Python 3.9–3.14+
+# PostgreSQL via modern Python drivers (sync psycopg3 + async asyncpg, Python 3.10–3.14+)
 postgres = [
-    "asyncpg>=0.29",             # Async pure-Python PostgreSQL (recommended, no build deps)
+    "psycopg[binary]>=3.1",
+    "asyncpg>=0.29",
 ]
 
-# PostgreSQL via psycopg2-binary (pre-built wheel — Python 3.9–3.12 only)
-# If binary wheel is not available for your Python version, use the 'postgres' extra instead.
+# PostgreSQL legacy psycopg2-binary driver
 postgres-binary = [
     "psycopg2-binary>=2.9",
 ]
 
-# MySQL support (pure Python, no system dependencies)
+# MySQL support (pure Python, no system dependencies; cryptography enables MySQL 8+ caching_sha2_password)
 mysql = [
     "PyMySQL>=1.1",
+    "cryptography>=41.0",
     "mysql-connector-python>=8.4",
 ]
 
-# MariaDB support (REQUIRES SYSTEM DEPENDENCIES)
-# Before installing: sudo apt-get install libmariadb-dev (Debian/Ubuntu)
-#                    or brew install mariadb-connector-c (macOS)
+# MariaDB support (REQUIRES SYSTEM DEPENDENCIES for mariadb-native; pure Python via PyMySQL)
 mariadb = [
     "PyMySQL>=1.0",  # Pure Python, works with MariaDB, no system deps required
+    "cryptography>=41.0",
 ]
 
 # MariaDB native driver (use only if you have MariaDB Connector/C installed)
@@ -111,9 +110,9 @@ mssql-odbc = [
     "pyodbc>=4.0",  # Requires: ODBC driver installed on system
 ]
 
-# Oracle support (REQUIRES SYSTEM DEPENDENCIES)
+# Oracle support (python-oracledb Thin Mode requires no system dependencies)
 oracle = [
-    "oracledb>=2.0",  # Requires: Oracle Instant Client
+    "oracledb>=2.0",
 ]
 
 # Cassandra support
@@ -134,10 +133,12 @@ snowflake = [
 
 databricks = [
     "databricks-sql-connector>=3.0.0",
+    "databricks-sqlalchemy>=2.0.0",
 ]
 
 redshift = [
     "sqlalchemy-redshift>=0.8.0",
+    "psycopg2-binary>=2.9",
 ]
 
 # ── Local & Real-time OLAP ────────────────────────────────────────────
@@ -149,6 +150,24 @@ duckdb = [
 clickhouse = [
     "clickhouse-connect>=0.7.0",
     "clickhouse-sqlalchemy>=0.3.0",
+]
+
+# ── Delta Lake & Lakehouses ───────────────────────────────────────────
+delta = [
+    "deltalake>=0.17",
+    "pyarrow>=14.0",
+    "duckdb>=1.1.0",
+    "duckdb-engine>=0.13.0",
+]
+
+# ── Distributed Query Engines ─────────────────────────────────────────
+trino = [
+    "trino>=0.328",
+    "sqlalchemy-trino>=0.5.0",
+]
+
+athena = [
+    "PyAthena>=3.0.0",
 ]
 
 # Convenience bundle for modern analytics
@@ -217,9 +236,13 @@ all-databases = [
     "sqlalchemy-bigquery>=1.11.0",
     "snowflake-sqlalchemy>=1.6.0",
     "duckdb-engine>=0.13.0",
+    "duckdb>=1.1.0",
+    "deltalake>=0.17",
+    "pyarrow>=14.0",
     "clickhouse-connect>=0.7.0",
     "sqlalchemy-redshift>=0.8.0",
     "databricks-sql-connector>=3.0.0",
+    "databricks-sqlalchemy>=2.0.0",
 ]
 
 # All optional features
@@ -231,9 +254,13 @@ all-features = [
     "sqlalchemy-bigquery>=1.11.0",
     "snowflake-sqlalchemy>=1.6.0",
     "duckdb-engine>=0.13.0",
+    "duckdb>=1.1.0",
+    "deltalake>=0.17",
+    "pyarrow>=14.0",
     "clickhouse-connect>=0.7.0",
     "sqlalchemy-redshift>=0.8.0",
     "databricks-sql-connector>=3.0.0",
+    "databricks-sqlalchemy>=2.0.0",
     "langsmith>=0.1",
 ]
 
@@ -300,6 +327,7 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=4.0",
     "pytest-asyncio>=1.0",
+    "pyarrow>=14.0",
     "flake8>=6.0",
     "isort>=5.12",
     "autopep8>=2.0",

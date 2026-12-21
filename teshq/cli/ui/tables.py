@@ -11,12 +11,12 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, List
 
-
+from rich import box
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from teshq.cli.ui.theme import Colors, Icons, Spacing, ROUNDED_BOX, console
+from teshq.cli.ui.theme import Colors, Icons, OPENCODE_LEFT_BOX, Spacing, console
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -99,10 +99,10 @@ def render_results_table(
         show_header=True,
         header_style=f"bold {Colors.PRIMARY}",
         border_style=Colors.BORDER_SUBTLE,
-        box=ROUNDED_BOX,
+        box=box.SIMPLE_HEAD,
         expand=False,
         show_lines=False,
-        row_styles=["", f"on {Colors.SURFACE_1}"],
+        row_styles=["", "dim"],
     )
 
     # Index column
@@ -114,10 +114,12 @@ def render_results_table(
         no_wrap=True,
     )
 
+    from rich.markup import escape as _escape_markup
+
     # Data columns
     for h, align in zip(headers, alignments):
         table.add_column(
-            h,
+            _escape_markup(str(h)),
             justify=align,
             style=Colors.TEXT_SECONDARY,
             overflow="fold",
@@ -131,7 +133,7 @@ def render_results_table(
     # ── Card title ────────────────────────────────────────────────────
     count_str = f"{total_rows:,} record{'s' if total_rows != 1 else ''}"
     card_title = (
-        f"[{Colors.TEXT_TERTIARY}]{title}[/{Colors.TEXT_TERTIARY}]"
+        f"[{Colors.TEXT_TERTIARY}]{_escape_markup(str(title))}[/{Colors.TEXT_TERTIARY}]"
         f"  [{Colors.TEXT_MUTED}]({count_str})[/{Colors.TEXT_MUTED}]"
     )
 
@@ -144,7 +146,7 @@ def render_results_table(
             f"Use --limit or /export to view all[/{Colors.TEXT_MUTED}]"
         )
     elif summary:
-        footer = f"[{Colors.TEXT_MUTED}]{summary}[/{Colors.TEXT_MUTED}]"
+        footer = f"[{Colors.TEXT_MUTED}]{_escape_markup(str(summary))}[/{Colors.TEXT_MUTED}]"
 
     return Panel(
         table,
@@ -152,8 +154,9 @@ def render_results_table(
         title_align="left",
         subtitle=footer,
         subtitle_align="right" if footer else "left",
-        border_style=Colors.BORDER_SUBTLE,
-        box=ROUNDED_BOX,
+        border_style=Colors.SUCCESS,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     )
 

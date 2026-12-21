@@ -65,6 +65,8 @@ def calculate_delay(attempt: int, config: RetryConfig) -> float:
 
 def is_retryable(exception: Exception, config: RetryConfig) -> bool:
     """Determine if an exception should trigger a retry."""
+    if getattr(exception, "retryable", None) is False:
+        return False
     # Explicit retry control
     if isinstance(exception, RetryableError):
         return True
@@ -75,6 +77,63 @@ def is_retryable(exception: Exception, config: RetryConfig) -> bool:
     return any(isinstance(exception, exc_type) for exc_type in config.retryable_exceptions)
 
 
+def _execute_with_retry_loop(
+    func: Callable,
+    args: tuple,
+    kwargs: dict,
+    config: RetryConfig,
+    operation_name: str,
+) -> Any:
+    """Run ``func(*args, **kwargs)`` under exponential-backoff retry configuration."""
+    last_exception = None
+    for attempt in range(1, config.max_attempts + 1):
+        try:
+            logger.debug(
+                f"Attempting {operation_name}",
+                attempt=attempt,
+                max_attempts=config.max_attempts,
+                operation_name=operation_name,
+            )
+            result = func(*args, **kwargs)
+            if attempt > 1:
+                logger.success(
+                    f"Succeeded {operation_name} after retries", attempt=attempt, operation_name=operation_name
+                )
+            return result
+        except Exception as exc:
+            last_exception = exc
+            if not is_retryable(exc, config):
+                logger.error(
+                    f"Non-retryable error in {operation_name}",
+                    error=exc,
+                    attempt=attempt,
+                    operation_name=operation_name,
+                )
+                raise
+            if attempt == config.max_attempts:
+                logger.error(
+                    f"Max retries exceeded for {operation_name}",
+                    error=exc,
+                    attempt=attempt,
+                    max_attempts=config.max_attempts,
+                    operation_name=operation_name,
+                )
+                break
+            delay = calculate_delay(attempt, config)
+            logger.warning(
+                f"Retry {attempt} failed for {operation_name}, retrying",
+                error=exc,
+                attempt=attempt,
+                next_delay_seconds=delay,
+                operation_name=operation_name,
+            )
+            time.sleep(delay)
+
+    if last_exception is not None:
+        raise last_exception
+    raise RuntimeError(f"No attempts were made for {operation_name} (max_attempts={config.max_attempts})")
+
+
 def retry_with_backoff(config: Optional[RetryConfig] = None, operation_name: str = "operation"):
     """
     Decorator to add retry logic with exponential backoff to functions.
@@ -83,70 +142,12 @@ def retry_with_backoff(config: Optional[RetryConfig] = None, operation_name: str
         config: RetryConfig instance with retry parameters
         operation_name: Name of the operation for logging
     """
-    if config is None:
-        config = RetryConfig()
+    active_config = config if config is not None else RetryConfig()
 
     def decorator(func: Callable) -> Callable:
         @wraps(func)
         def wrapper(*args, **kwargs) -> Any:
-            last_exception = None
-
-            for attempt in range(1, config.max_attempts + 1):
-                try:
-                    logger.debug(
-                        f"Attempting {operation_name}",
-                        attempt=attempt,
-                        max_attempts=config.max_attempts,
-                        operation_name=operation_name,
-                    )
-
-                    result = func(*args, **kwargs)
-
-                    if attempt > 1:
-                        logger.success(
-                            f"Succeeded {operation_name} after retries", attempt=attempt, operation_name=operation_name
-                        )
-
-                    return result
-
-                except Exception as e:
-                    last_exception = e
-
-                    if not is_retryable(e, config):
-                        logger.error(
-                            f"Non-retryable error in {operation_name}",
-                            error=e,
-                            attempt=attempt,
-                            operation_name=operation_name,
-                        )
-                        raise
-
-                    if attempt == config.max_attempts:
-                        logger.error(
-                            f"Max retries exceeded for {operation_name}",
-                            error=e,
-                            attempt=attempt,
-                            max_attempts=config.max_attempts,
-                            operation_name=operation_name,
-                        )
-                        break
-
-                    delay = calculate_delay(attempt, config)
-
-                    logger.warning(
-                        f"Retry {attempt} failed for {operation_name}, retrying",
-                        error=e,
-                        attempt=attempt,
-                        next_delay_seconds=delay,
-                        operation_name=operation_name,
-                    )
-
-                    time.sleep(delay)
-
-            # If we get here, all retries failed
-            if last_exception is not None:
-                raise last_exception
-            raise RuntimeError(f"No attempts were made for {operation_name} (max_attempts={config.max_attempts})")
+            return _execute_with_retry_loop(func, args, kwargs, active_config, operation_name)
 
         return wrapper
 

@@ -99,83 +99,96 @@ def display_confirmation(name: str, email: str) -> bool:
     return confirm("Proceed with subscription?", default=True)
 
 
+def _persist_subscriber_metadata(email: str, subscriber_id: Optional[str]) -> None:
+    """Save subscriber email and optional ID locally."""
+    save_data = {"SUBSCRIBER_EMAIL": email}
+    if subscriber_id:
+        info(f"Subscriber ID: {subscriber_id}", dim=True)
+        save_data["SUBSCRIBER_ID"] = subscriber_id
+    save_config(save_data)
+
+
+def _handle_disposable_email(result, email: str) -> int:
+    error(result.message)
+    space()
+    warning("Please use a permanent email address such as:")
+    info("  • Gmail, Outlook, Yahoo", indent=1)
+    info("  • Your work or school email", indent=1)
+    info("  • Your personal domain", indent=1)
+    return 1
+
+
+def _handle_invalid_subscription_input(result, email: str) -> int:
+    error(result.message)
+    if result.details:
+        space()
+        warning("Validation Details:")
+        for key, value in result.details.items():
+            info(f"  • {key}: {value}", indent=1)
+    return 1
+
+
 def handle_subscription_result(result, email: str) -> int:
     """Handle and display subscription result."""
     space()
-    if result.status == SubscriptionStatus.SUCCESS:
-        success("🎉 Subscription successful! Welcome to TESHQ.")
-        save_data = {"SUBSCRIBER_EMAIL": email}
-        if result.subscriber_id:
-            info(f"Subscriber ID: {result.subscriber_id}", dim=True)
-            save_data["SUBSCRIBER_ID"] = result.subscriber_id
-        save_config(save_data)
-        space()
-        tip("Check your email for a confirmation message")
+    if result.status in (SubscriptionStatus.SUCCESS, SubscriptionStatus.RESUBSCRIBED):
+        msg = (
+            "🎉 Subscription successful! Welcome to TESHQ."
+            if result.status == SubscriptionStatus.SUCCESS
+            else "🎉 Welcome back! You have been re-subscribed."
+        )
+        success(msg)
+        _persist_subscriber_metadata(email, result.subscriber_id)
+        if result.status == SubscriptionStatus.SUCCESS:
+            space()
+            tip("Check your email for a confirmation message")
         return 0
-
-    elif result.status == SubscriptionStatus.RESUBSCRIBED:
-        success("🎉 Welcome back! You have been re-subscribed.")
-        save_data = {"SUBSCRIBER_EMAIL": email}
-        if result.subscriber_id:
-            info(f"Subscriber ID: {result.subscriber_id}", dim=True)
-            save_data["SUBSCRIBER_ID"] = result.subscriber_id
-        save_config(save_data)
-        return 0
-
-    elif result.status == SubscriptionStatus.ALREADY_SUBSCRIBED:
+    if result.status == SubscriptionStatus.ALREADY_SUBSCRIBED:
         info("You are already subscribed. Thank you!")
         if result.subscriber_id:
             info(f"Subscriber ID: {result.subscriber_id}", dim=True)
         return 0
+    if result.status == SubscriptionStatus.DISPOSABLE_EMAIL:
+        return _handle_disposable_email(result, email)
+    if result.status == SubscriptionStatus.INVALID_INPUT:
+        return _handle_invalid_subscription_input(result, email)
 
-    elif result.status == SubscriptionStatus.DISPOSABLE_EMAIL:
-        error(result.message)
-        space()
-        warning("Please use a permanent email address such as:")
-        info("  • Gmail, Outlook, Yahoo", indent=1)
-        info("  • Your work or school email", indent=1)
-        info("  • Your personal domain", indent=1)
-        return 1
-
-    elif result.status == SubscriptionStatus.INVALID_INPUT:
-        error(result.message)
-        if result.details:
-            space()
-            warning("Validation Details:")
-            for key, value in result.details.items():
-                info(f"  • {key}: {value}", indent=1)
-        return 1
-
-    elif result.status == SubscriptionStatus.RATE_LIMITED:
-        warning(f"⏳ {result.message}")
+    _error_tips = {
+        SubscriptionStatus.RATE_LIMITED: ("warn", f"⏳ {result.message}", "Please try again later"),
+        SubscriptionStatus.SERVICE_UNAVAILABLE: ("err", f"🔧 {result.message}", "Please try again later"),
+        SubscriptionStatus.PERMANENTLY_DELETED: (
+            "err_dim",
+            f"🚫 {result.message}",
+            "This email address cannot be used for subscriptions.",
+        ),
+        SubscriptionStatus.CLIENT_ERROR: (
+            "err",
+            f"🌐 {result.message}",
+            "Check your internet connection and try again",
+        ),
+    }
+    kind, heading, footer_hint = _error_tips.get(
+        result.status,
+        (
+            "err",
+            result.message,
+            "If this issue persists, please report it at:\nhttps://github.com/theshashank1/TESH-Query/issues",
+        ),
+    )
+    if kind == "warn":
+        warning(heading)
         space()
         info("This is a temporary rate limit to prevent abuse.", dim=True)
-        tip("Please try again later")
-        return 1
-
-    elif result.status == SubscriptionStatus.SERVICE_UNAVAILABLE:
-        error(f"🔧 {result.message}")
+        tip(footer_hint)
+    elif kind == "err_dim":
+        error(heading)
         space()
-        tip("Please try again later")
-        return 1
-
-    elif result.status == SubscriptionStatus.PERMANENTLY_DELETED:
-        error(f"🚫 {result.message}")
-        space()
-        info("This email address cannot be used for subscriptions.", dim=True)
-        return 1
-
-    elif result.status == SubscriptionStatus.CLIENT_ERROR:
-        error(f"🌐 {result.message}")
-        space()
-        tip("Check your internet connection and try again")
-        return 1
-
+        info(footer_hint, dim=True)
     else:
-        error(result.message)
+        error(heading)
         space()
-        tip("If this issue persists, please report it at:\nhttps://github.com/theshashank1/TESH-Query/issues")
-        return 1
+        tip(footer_hint)
+    return 1
 
 
 @app.callback(invoke_without_command=True)

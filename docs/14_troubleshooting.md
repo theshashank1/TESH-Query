@@ -7,7 +7,7 @@ This guide provides troubleshooting steps and solutions for common operational a
 ## 🛠️ Configuration & Credential Errors
 
 ### 1. `Database URL is required`
-- **Cause:** No `DATABASE_URL` is set in the environment, `~/.teshq/.env`, or passed to the client.
+- **Cause:** No `DATABASE_URL` is set in the environment, `~/.teshq/.teshq.env`, or passed to the client.
 - **Solution:**
   ```bash
   teshq config --db
@@ -19,7 +19,9 @@ This guide provides troubleshooting steps and solutions for common operational a
 - **Cause:** Provider is set to `google` (default) but no API key is detected.
 - **Solution:**
   ```bash
-  teshq config --gemini
+  teshq config --llm-provider google --gemini-api-key "AIzaSy..."
+  # Or interactively:
+  teshq config --ai
   # Or export directly:
   export GEMINI_API_KEY="AIzaSy..."
   ```
@@ -28,7 +30,9 @@ This guide provides troubleshooting steps and solutions for common operational a
 - **Cause:** Provider is configured as `azure` but required endpoint parameters are missing.
 - **Solution:**
   ```bash
-  teshq config --azure
+  teshq config --ai
+  # Or non-interactively:
+  teshq config --llm-provider azure --azure-endpoint https://... --azure-deployment gpt-4o --azure-api-key ...
   ```
 
 ---

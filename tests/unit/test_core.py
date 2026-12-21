@@ -148,7 +148,10 @@ class TestIntrospectSecurity:
             ("cockroachdb://root@host:26257/defaultdb", SQLDialect.POSTGRESQL, "PostgreSQL"),
             ("mariadb://user:pass@host:3306/db", SQLDialect.MYSQL, "MySQL"),
             ("duckdb:///my.duckdb", SQLDialect.DUCKDB, "DuckDB"),
-            ("trino://user@host:8080/hive/default", SQLDialect.GENERIC, "Trino SQL"),
+            ("delta:///data/lakehouse", SQLDialect.DELTALAKE, "Delta Lake"),
+            ("trino://user@host:8080/hive/default", SQLDialect.TRINO, "Trino"),
+            ("presto://user@host:8080/hive/default", SQLDialect.PRESTO, "Presto"),
+            ("athena://:@athena.us-east-1.amazonaws.com/default", SQLDialect.ATHENA, "Amazon Athena"),
             ("teradatasql://user:pass@host/db", SQLDialect.GENERIC, "Teradatasql SQL"),
             ("sap+hana://user:pass@host:30015/db", SQLDialect.GENERIC, "Sap SQL"),
         ]
@@ -157,3 +160,45 @@ class TestIntrospectSecurity:
             assert dialect == expected_dialect, f"For {url}, expected {expected_dialect}, got {dialect}"
             display = get_dialect_display_name(dialect, url)
             assert display == expected_display, f"For {url}, expected {expected_display}, got {display}"
+
+    def test_schema_cache_ignores_empty_and_invalidates_on_db_mtime(self, tmp_path, monkeypatch):
+        import hashlib
+        import json
+        import os
+        import sqlite3
+        import time
+        from teshq.core.engine import TeshEngine
+
+        schema_dir = tmp_path / "schema_cache"
+        schema_dir.mkdir()
+        monkeypatch.setattr("teshq.config.paths.SCHEMA_DIR", schema_dir)
+
+        db_file = tmp_path / "evolving.sqlite"
+        sqlite3.connect(db_file).close()
+        db_url = f"sqlite:///{db_file}"
+
+        # Empty DB must not persist a poisoned empty schema cache file
+        eng1 = TeshEngine(db_url=db_url, provider="google", api_key="test-key")
+        g1 = eng1._get_schema_graph()
+        assert g1.get_all_tables() == []
+        cache_file = schema_dir / f"schema_cache_default_{hashlib.md5(db_url.encode()).hexdigest()}.json"
+        assert not cache_file.exists()
+
+        # Pre-existing empty cache file on disk must also be ignored once DB has tables
+        cache_file.write_text(json.dumps({"tables": {}, "dialect": "SQLite"}))
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT);")
+            conn.commit()
+        eng2 = TeshEngine(db_url=db_url, provider="google", api_key="test-key")
+        g2 = eng2._get_schema_graph()
+        assert "items" in g2.get_all_tables()
+
+        # Newer local DB mtime must invalidate cached schema automatically
+        cache_mtime = cache_file.stat().st_mtime
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("CREATE TABLE orders (id INT PRIMARY KEY);")
+            conn.commit()
+        os.utime(db_file, (time.time() + 5, cache_mtime + 5))
+        eng3 = TeshEngine(db_url=db_url, provider="google", api_key="test-key")
+        g3 = eng3._get_schema_graph()
+        assert {"items", "orders"}.issubset(set(g3.get_all_tables()))

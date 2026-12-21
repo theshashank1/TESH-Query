@@ -132,10 +132,6 @@ def _build_google_llm(
             "Set the GEMINI_API_KEY environment variable or pass api_key=."
         )
 
-    # Ensure the env var is set for the SDK
-    if not os.environ.get("GOOGLE_API_KEY"):
-        os.environ["GOOGLE_API_KEY"] = resolved_key
-
     resolved_model = model_name or "gemini-2.0-flash-lite"
 
     # langchain-google-genai >=4.0 moved top_k/top_p inside model_kwargs.
@@ -203,9 +199,9 @@ def _build_azure_llm(
     # Detect Azure AI Foundry Serverless endpoints (MaaS) which use the standard OpenAI API format
     # Normalise trailing slash
     resolved_endpoint = resolved_endpoint.rstrip("/")
-    
+
     is_serverless = (
-        "services.ai.azure.com" in resolved_endpoint 
+        "services.ai.azure.com" in resolved_endpoint
         or "models.ai.azure.com" in resolved_endpoint
         or resolved_endpoint.endswith("/v1")
     )
@@ -217,7 +213,7 @@ def _build_azure_llm(
             resolved_endpoint = f"{base_part}/openai/v1"
         elif not resolved_endpoint.endswith("/v1"):
             resolved_endpoint = f"{resolved_endpoint}/v1"
-            
+
         return ChatOpenAI(
             base_url=resolved_endpoint,
             api_key=resolved_key,

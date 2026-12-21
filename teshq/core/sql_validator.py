@@ -12,7 +12,7 @@ are not triggered.
 """
 
 import re
-from typing import List, Optional
+from typing import Any, Optional
 
 import sqlparse
 from sqlparse.sql import Statement
@@ -36,11 +36,18 @@ _BLOCKED_STATEMENT_TYPES = frozenset(
         "EXECUTE",
         "COPY",
         "SHUTDOWN",
+        "INSERT",
+        "MERGE",
+        "UPSERT",
+        "CALL",
+        "PRAGMA",
+        "VACUUM",
+        "REINDEX",
     }
 )
 
 # DDL/DML keyword tokens we block via AST token inspection when
-# get_type() returns None or "UNKNOWN" (e.g. multi-keyword statements).
+# get_type() returns None or "UNKNOWN" (e.g. multi-keyword statements or CTEs).
 _BLOCKED_KEYWORDS = frozenset(
     {
         "DROP",
@@ -56,12 +63,25 @@ _BLOCKED_KEYWORDS = frozenset(
         "EXECUTE",
         "COPY",
         "SHUTDOWN",
+        "INSERT",
+        "MERGE",
+        "UPSERT",
+        "CALL",
+        "PRAGMA",
+        "VACUUM",
+        "REINDEX",
     }
 )
 
-# Regex for SELECT * check — applied on the full SQL (still safe because
-# we only check for a structural pattern, not user-supplied literals).
-_SELECT_STAR_PATTERN = re.compile(r"\bSELECT\s+\*", re.IGNORECASE)
+# Keywords blocked only when they appear as the statement's top-level verb
+# (or DDL/DML command), so UPDATE t SET col = :v WHERE ... remains allowed.
+_TOP_LEVEL_BLOCKED_VERBS = frozenset({"SET", "LOAD", "IMPORT", "EXPORT"})
+
+# Standalone non-SELECT verbs allowed by legacy callers when constrained with WHERE
+_CONDITIONAL_DML_VERBS = frozenset({"DELETE", "UPDATE"})
+
+# Regex for SELECT * check — AST wildcard check is primary; regex retained as belt-and-suspenders.
+_SELECT_STAR_PATTERN = re.compile(r"\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?\*", re.IGNORECASE)
 
 # Named-param pattern (used to verify correct param style)
 _NAMED_PARAM_PATTERN = re.compile(r":[a-zA-Z_][a-zA-Z0-9_]*")
@@ -79,11 +99,67 @@ def _strip_string_literals(sql: str) -> str:
     return _STRING_LITERAL_RE.sub("''", sql)
 
 
-def _get_first_keyword(stmt: Statement) -> str:
-    """Return the normalized first keyword in a statement."""
+def _iter_significant_tokens(stmt: Statement):
+    """Yield (token, depth) for non-whitespace, non-comment flattened tokens."""
     from sqlparse import tokens as T
 
+    depth = 0
     for token in stmt.flatten():
+        if token.is_whitespace:
+            continue
+        if token.ttype is not None and (token.ttype in T.Comment or str(token.ttype).startswith("Token.Comment")):
+            continue
+        val = token.value or ""
+        if val == "(":
+            yield token, depth
+            depth += 1
+        elif val == ")":
+            depth = max(0, depth - 1)
+            yield token, depth
+        else:
+            yield token, depth
+
+
+def _extract_main_top_level_tokens(stmt: Statement):
+    """
+    Return depth-0 significant tokens belonging to the main statement,
+    skipping any leading WITH (...) CTE definitions so CTE smuggling cannot
+    hide DROP/INSERT or fake a WHERE clause on an outer DELETE/UPDATE.
+    """
+    all_sig = list(_iter_significant_tokens(stmt))
+    top = [(tok, idx) for idx, (tok, depth) in enumerate(all_sig) if depth == 0 and tok.value != ";"]
+    if not top:
+        return []
+
+    first_val = (getattr(top[0][0], "normalized", None) or top[0][0].value or "").strip().upper()
+    if first_val != "WITH":
+        return [tok for tok, _ in top]
+
+    # Walk past WITH [RECURSIVE] name [(cols)] AS (...) [, name2 AS (...)]
+    i = 1
+    n = len(all_sig)
+    while i < n:
+        tok, depth = all_sig[i]
+        val_u = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+        if depth == 0 and val_u in ("SELECT", "VALUES", "DELETE", "UPDATE", "INSERT", "DROP", "TRUNCATE",
+                                    "ALTER", "CREATE", "REPLACE", "MERGE", "UPSERT", "GRANT", "REVOKE",
+                                    "EXEC", "EXECUTE", "COPY", "SHUTDOWN", "ATTACH", "DETACH", "CALL",
+                                    "PRAGMA", "VACUUM", "REINDEX", "SET"):
+            break
+        i += 1
+    return [tok for tok, depth in all_sig[i:] if depth == 0 and tok.value != ";"]
+
+
+def _get_first_keyword(stmt: Statement) -> str:
+    """Return the normalized main statement verb (skipping leading CTEs and comments)."""
+    main_tokens = _extract_main_top_level_tokens(stmt)
+    if main_tokens:
+        tok = main_tokens[0]
+        return (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+
+    from sqlparse import tokens as T
+
+    for token, _ in _iter_significant_tokens(stmt):
         val = (getattr(token, "normalized", None) or token.value or "").strip().upper()
         if not val:
             continue
@@ -95,19 +171,87 @@ def _get_first_keyword(stmt: Statement) -> str:
 
 
 def _requires_where(stmt: Statement) -> bool:
-    """Return True if the statement is DELETE or UPDATE."""
+    """Return True if the main statement verb is DELETE or UPDATE."""
     kw = _get_first_keyword(stmt)
-    return kw in ("DELETE", "UPDATE")
+    return kw in _CONDITIONAL_DML_VERBS
 
 
 def _has_where_clause(stmt: Statement) -> bool:
-    """Return True if the statement contains a WHERE keyword."""
+    """Return True if the outer main statement contains a WHERE keyword."""
     from sqlparse import tokens as T
 
-    for token in stmt.flatten():
-        if token.ttype is T.Keyword and token.normalized.upper() == "WHERE":
+    for token in _extract_main_top_level_tokens(stmt):
+        if token.ttype is T.Keyword and (token.normalized or token.value).upper() == "WHERE":
             return True
     return False
+
+
+def _has_disallowed_wildcard(stmt: Statement) -> bool:
+    """
+    Detect wildcard `*` projections (SELECT *, SELECT DISTINCT *, SELECT u.*,
+    SELECT /* c */ *, SELECT id, *) while permitting aggregate calls like COUNT(*).
+    """
+    from sqlparse import tokens as T
+
+    toks = [tok for tok, _ in _iter_significant_tokens(stmt)]
+    for i, tok in enumerate(toks):
+        if tok.ttype is T.Literal.String or (tok.ttype is not None and tok.ttype in T.Literal.String):
+            continue
+        if tok.ttype is T.Wildcard:
+            is_func_arg = (
+                i >= 2
+                and toks[i - 1].value == "("
+                and i + 1 < len(toks)
+                and toks[i + 1].value == ")"
+                and toks[i - 2].ttype not in (T.Keyword, T.Keyword.DML, T.Keyword.CTE, T.Operator, T.Punctuation)
+                and not (toks[i - 2].value or "").endswith(".")
+            )
+            if not is_func_arg:
+                return True
+    return False
+
+
+_ALWAYS_ADMIN_TOKENS = {"PRAGMA", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH", "SHUTDOWN", "VACUUM", "REINDEX"}
+
+
+def _validate_statement_tokens(stmt: Statement, token_mod: Any) -> None:
+    """Inspect all non-literal AST tokens inside ``stmt`` for blocked DDL/DML verbs."""
+    kw_types = (token_mod.Keyword, token_mod.Keyword.DDL, token_mod.Keyword.DML, token_mod.Keyword.CTE)
+    for tok, depth in _iter_significant_tokens(stmt):
+        is_literal = tok.ttype is not None and (
+            tok.ttype in token_mod.Literal or str(tok.ttype).startswith("Token.Literal")
+        )
+        if is_literal:
+            continue
+        val = (getattr(tok, "normalized", None) or tok.value or "").strip().upper()
+        if not val:
+            continue
+        if val in ("REPLACE", "INSERT"):
+            if tok.ttype is token_mod.Keyword.DML:
+                raise ValidationError(f"{val} statements are not allowed.", field="sql")
+        elif depth > 0 and val in _CONDITIONAL_DML_VERBS and tok.ttype is token_mod.Keyword.DML:
+            raise ValidationError(f"{val} statements inside CTEs or subqueries are not allowed.", field="sql")
+        elif val in _BLOCKED_KEYWORDS and (tok.ttype in kw_types or val in _ALWAYS_ADMIN_TOKENS):
+            raise ValidationError(f"{val} statements are not allowed.", field="sql")
+
+
+def _validate_single_statement(stmt: Statement, token_mod: Any) -> None:
+    """Validate structural statement type, top-level verb, token AST, WHERE, and wildcard rules."""
+    stmt_type: str = (stmt.get_type() or "").upper()
+    if stmt_type in _BLOCKED_STATEMENT_TYPES:
+        raise ValidationError(f"{stmt_type} statements are not allowed.", field="sql")
+
+    first_kw = _get_first_keyword(stmt)
+    if first_kw in _BLOCKED_KEYWORDS or first_kw in _TOP_LEVEL_BLOCKED_VERBS:
+        raise ValidationError(f"{first_kw} statements are not allowed.", field="sql")
+
+    _validate_statement_tokens(stmt, token_mod)
+
+    if _requires_where(stmt) and not _has_where_clause(stmt):
+        raise ValidationError(f"{first_kw} without WHERE clause is not allowed.", field="sql")
+
+    if _has_disallowed_wildcard(stmt):
+        raise ValidationError("SELECT * is not allowed. Specify explicit column names.", field="sql")
 
 
 def validate_sql(sql: str, dialect: Optional[str] = None) -> None:
@@ -115,10 +259,11 @@ def validate_sql(sql: str, dialect: Optional[str] = None) -> None:
     Validate SQL against safety rules using sqlparse AST analysis.
 
     Rules enforced:
-    - No DROP / TRUNCATE / ALTER / CREATE statements
+    - No multiple SQL statements in a single call
+    - No DROP / TRUNCATE / ALTER / CREATE / INSERT / MERGE / CALL / PRAGMA / GRANT / COPY / SHUTDOWN statements
     - No DELETE without WHERE clause
     - No UPDATE without WHERE clause
-    - No SELECT *
+    - No SELECT * / SELECT u.* / SELECT DISTINCT * (COUNT(*) allowed)
     - No positional parameters (?, $1, %s) — must use :param_name syntax
 
     The optional ``dialect`` parameter (e.g. "SQLite", "PostgreSQL", "MySQL",
@@ -138,45 +283,22 @@ def validate_sql(sql: str, dialect: Optional[str] = None) -> None:
     if not sql or not sql.strip():
         return  # Empty SQL is handled upstream as a generation failure
 
-    # Parse all statements (handles multi-statement input)
-    parsed: List[Statement] = sqlparse.parse(sql)
+    from sqlparse import tokens as T
 
-    for stmt in parsed:
-        stmt_type: str = (stmt.get_type() or "").upper()
+    active_statements = [
+        stmt for stmt in sqlparse.parse(sql)
+        if any(tok.value != ";" for tok, _ in _iter_significant_tokens(stmt))
+    ]
+    if len(active_statements) > 1:
+        raise ValidationError("Multiple SQL statements are not allowed.", field="sql")
 
-        # 1. Block DDL by statement type
-        if stmt_type in _BLOCKED_STATEMENT_TYPES:
-            raise ValidationError(
-                f"{stmt_type} statements are not allowed.",
-                field="sql",
-            )
+    for stmt in active_statements:
+        _validate_single_statement(stmt, T)
 
-        # 2. Block DDL by first keyword (catches cases where get_type()
-        #    returns None, e.g. "CREATE OR REPLACE PROCEDURE ...")
-        first_kw = _get_first_keyword(stmt)
-        if first_kw in _BLOCKED_KEYWORDS:
-            raise ValidationError(
-                f"{first_kw} statements are not allowed.",
-                field="sql",
-            )
-
-        # 3. DELETE / UPDATE must have WHERE
-        if _requires_where(stmt) and not _has_where_clause(stmt):
-            raise ValidationError(
-                f"{first_kw} without WHERE clause is not allowed.",
-                field="sql",
-            )
-
-    # 4. SELECT * check (regex on full SQL — structural pattern, safe)
-    if _SELECT_STAR_PATTERN.search(sql):
-        raise ValidationError(
-            "SELECT * is not allowed. Specify explicit column names.",
-            field="sql",
-        )
-
-    # 5. Positional parameters — check on SQL with string literals stripped
-    #    to avoid false positives like WHERE url LIKE '%s%'
     stripped = _strip_string_literals(sql)
+    if _SELECT_STAR_PATTERN.search(stripped):
+        raise ValidationError("SELECT * is not allowed. Specify explicit column names.", field="sql")
+
     if _POSITIONAL_PARAM_PATTERN.search(stripped):
         raise ValidationError(
             "Positional parameters (?, $1, %s) are not allowed. Use :param_name syntax.",

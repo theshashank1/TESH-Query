@@ -14,7 +14,7 @@ Welcome to the official documentation for **TESH-Query (TESHQ)** — the autonom
 | **[04. Universal Database Dialects](04_database_dialects.md)** | Comprehensive guide to all SQLAlchemy-supported databases: Cloud Warehouses, OLAP, Relational, compound URLs, and views. | DBAs, Data Engineers |
 | **[05. Multi-DB Federation](05_multi_database_federation.md)** | Named database connections, credential masking, parallel subqueries via thread pools, and vectorized DataFrame joins. | Data Engineers, Architects |
 | **[06. AST Security Firewall](06_security_firewall.md)** | Abstract Syntax Tree parsing, read-only enforcement, destructive token blocking, parameter binding, and credential redaction. | Security Engineers, DBAs |
-| **[07. CLI Reference & Terminal](07_cli_reference.md)** | Complete CLI reference: `teshq chat` REPL, HUD, slash commands, query flags (`--dry-run`, `--explain`, `--save-*`), and db commands. | Analysts, Developers |
+| **[07. CLI Reference & Terminal](07_cli_reference.md)** | Complete CLI reference: `teshq ui` Studio, HUD, query flags (`--dry-run`, `--explain`, `--save-*`), and db commands. | Analysts, Developers |
 | **[08. Python SDK & Modern Analytics](08_python_sdk.md)** | Zero-copy Polars, Apache Arrow, Pandas, multi-turn `TeshChatSession`, async execution, streaming, and BYOE engine pooling. | Data Scientists, Developers |
 | **[09. Offline & Air-Gapped Mode](09_offline_local_inference.md)** | 100% offline local inference via GGUF models (`llama.cpp`), CUDA/Metal acceleration, and GBNF grammar constraints. | Enterprise, Security |
 | **[10. Configuration & Secrets](10_configuration_and_secrets.md)** | Pydantic V2 layered configuration priority chain, credential masking, `.env`, and YAML configurations. | DevOps, SysAdmins |
@@ -29,7 +29,7 @@ Welcome to the official documentation for **TESH-Query (TESHQ)** — the autonom
 
 ### For Data Analysts & Business Users
 1. Start with the **[Overview](01_overview.md)** to understand how natural language is converted to SQL.
-2. Read the **[CLI Reference & Interactive Terminal](07_cli_reference.md)** to learn how to use `teshq chat`, run slash commands (`/tables`, `/copy`, `/explain`), and export data to CSV/Excel/SQLite.
+2. Read the **[CLI Reference & Interactive Terminal](07_cli_reference.md)** to learn how to use `teshq ui`, run queries, and export data to CSV/Excel/SQLite.
 3. Review **[Universal Database Dialects](04_database_dialects.md)** to verify your database connection strings.
 
 ### For Data Engineers & Python Developers
@@ -47,8 +47,8 @@ Welcome to the official documentation for **TESH-Query (TESHQ)** — the autonom
 ## ⚡ Quick Links & Cheatsheet
 
 ```bash
-# 1. Start the interactive chat terminal
-teshq chat
+# 1. Start the interactive Terminal Studio UI
+teshq ui
 
 # 2. Run a one-off query with a limit
 teshq query "top 10 customers by spend" -n 10

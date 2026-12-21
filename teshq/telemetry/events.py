@@ -11,11 +11,16 @@ All events are written to a single file: ~/.teshq/metrics/usage_metrics.jsonl
 
 from __future__ import annotations
 
+from contextlib import suppress
 import datetime
 import json
+import os
 from pathlib import Path
+import threading
 
 from typing import Any, Optional
+
+_METRICS_WRITE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -26,6 +31,11 @@ _OPT_OUT_ENV = "TESHQ_NO_TELEMETRY"
 _OPT_OUT_FILE = Path.home() / ".teshq" / "telemetry_opt_out"
 # Single canonical metrics file path (for telemetry status display)
 _LOCAL_LOG = Path.home() / ".teshq" / "metrics" / "usage_metrics.jsonl"
+
+
+def _opt_out_file() -> Path:
+    from teshq.config.paths import TESHQ_DIR
+    return TESHQ_DIR / "telemetry_opt_out"
 
 
 def _metrics_file() -> Path:
@@ -44,30 +54,28 @@ def is_telemetry_enabled() -> bool:
     import os
     if os.getenv(_OPT_OUT_ENV, "").lower() in ("1", "true", "yes"):
         return False
-    if _OPT_OUT_FILE.exists():
+    if _opt_out_file().exists():
         return False
     return True
 
 
 def set_telemetry_enabled(enabled: bool) -> None:
     """Enable or disable telemetry (persisted to disk)."""
+    opt_file = _opt_out_file()
     try:
-        _OPT_OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        opt_file.parent.mkdir(parents=True, exist_ok=True)
         if enabled:
-            if _OPT_OUT_FILE.exists():
-                _OPT_OUT_FILE.unlink()
+            if opt_file.exists():
+                opt_file.unlink()
         else:
-            _OPT_OUT_FILE.touch()
+            opt_file.touch()
     except OSError:
         pass
 
 
 def _is_opted_out() -> bool:
     """Return True if the user has disabled telemetry."""
-    import os
     if not is_telemetry_enabled():
-        return True
-    if os.getenv("TESHQ_NO_TELEMETRY", "").lower() in ("1", "true", "yes"):
         return True
     try:
         from teshq.config.settings import get_settings
@@ -81,15 +89,20 @@ def _is_opted_out() -> bool:
 # ---------------------------------------------------------------------------
 
 def _record_local(event_type: str, **data: object) -> None:
-    """Append one JSONL line to the single local metrics file."""
+    """Append one JSONL line to the local metrics file safely across threads."""
     record = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "event_type": event_type,
         **data,
     }
+    line = json.dumps(record) + "\n"
     try:
-        with open(_metrics_file(), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
+        metrics_path = _metrics_file()
+        with _METRICS_WRITE_LOCK:
+            with open(metrics_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            with suppress(OSError):
+                os.chmod(metrics_path, 0o600)
     except OSError:
         pass  # never crash the CLI due to metrics
 
@@ -228,4 +241,3 @@ def get_query_metrics() -> list:
     except OSError:
         pass
     return events
-

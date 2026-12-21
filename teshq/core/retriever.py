@@ -33,17 +33,19 @@ from teshq.utils.logging import logger
 # Re-use stop-words from schema_pruner to keep the two modules in sync
 from teshq.core.schema_pruner import _STOP_WORDS
 
+_ALPHA_TOKEN_RE = re.compile(r"[a-z]+")
+
 
 def _tokenize(text: str) -> List[str]:
     """Split *text* into lowercase alpha tokens, excluding stop-words.
-    
+
     Splits snake_case identifiers and handles simple plurals so that natural
     language queries match schema identifiers accurately.
     """
     clean_text = text.replace("_", " ").lower()
     raw_tokens = [
         tok
-        for tok in re.findall(r"[a-z]+", clean_text)
+        for tok in _ALPHA_TOKEN_RE.findall(clean_text)
         if tok not in _STOP_WORDS and len(tok) > 1
     ]
     tokens: List[str] = []
@@ -74,6 +76,9 @@ class SchemaRetriever:
         # token → number of tables containing it
         self._df: Counter = Counter()
         self._num_tables: int = 0
+        self._idf_cache: Dict[str, float] = {}
+        self._doc_weights: Dict[str, Dict[str, float]] = {}
+        self._doc_norms: Dict[str, float] = {}
         self._build_index()
 
     # ------------------------------------------------------------------
@@ -81,7 +86,7 @@ class SchemaRetriever:
     # ------------------------------------------------------------------
 
     def _build_index(self) -> None:
-        """Build inverted index from SchemaGraph tables and columns."""
+        """Build inverted index and precompute IDF weights and document norms."""
         self._num_tables = len(self._graph.tables)
         for table_name, col_descriptors in self._graph.tables.items():
             # Combine table name with all column descriptors
@@ -89,8 +94,18 @@ class SchemaRetriever:
             tokens = _tokenize(doc_text)
             tf = Counter(tokens)
             self._tf[table_name] = tf
-            for tok in set(tokens):
+            for tok in tf:
                 self._df[tok] += 1
+
+        self._idf_cache = {
+            tok: math.log((1 + self._num_tables) / (1 + df)) + 1
+            for tok, df in self._df.items()
+            if df > 0
+        }
+        for table_name, tf in self._tf.items():
+            weights = {tok: count * self._idf_cache.get(tok, 0.0) for tok, count in tf.items()}
+            self._doc_weights[table_name] = weights
+            self._doc_norms[table_name] = math.sqrt(sum(w * w for w in weights.values()))
 
     # ------------------------------------------------------------------
     # Retrieval
@@ -103,6 +118,62 @@ class SchemaRetriever:
         cols_str = ", ".join(self._graph.tables[table_name])
         repr_str = f"TABLE {table_name}({cols_str})\n"
         return max(1, len(repr_str) // 4)
+
+    def _select_seed_tables(self, nl_query: str, top_k: int) -> List[str]:
+        """Rank schema tables against ``nl_query`` or fall back to most connected tables."""
+        query_tokens = _tokenize(nl_query)
+        if not query_tokens:
+            logger.debug("No meaningful tokens in query — falling back to most connected tables")
+            return self._graph.most_connected_tables(limit=top_k)
+        query_tf = Counter(query_tokens)
+        q_weights = {term: count * self._idf(term) for term, count in query_tf.items()}
+        q_norm = math.sqrt(sum(w * w for w in q_weights.values()))
+        if q_norm == 0:
+            return self._graph.most_connected_tables(limit=top_k)
+
+        scores: Dict[str, float] = {}
+        for table_name, doc_weights in self._doc_weights.items():
+            d_norm = self._doc_norms.get(table_name, 0.0)
+            if d_norm == 0:
+                continue
+            dot = sum(qw * doc_weights.get(term, 0.0) for term, qw in q_weights.items())
+            if dot > 0:
+                scores[table_name] = dot / (q_norm * d_norm)
+
+        if not scores:
+            logger.debug("No tables matched query — falling back to most connected tables")
+            return self._graph.most_connected_tables(limit=top_k)
+        return sorted(scores, key=lambda t: scores[t], reverse=True)[:top_k]
+
+    def _expand_fk_neighbors(self, candidates: List[str]) -> List[str]:
+        """Append FK-connected neighbor tables without duplicating seed tables."""
+        expanded: List[str] = list(candidates)
+        for table in candidates:
+            for neighbor in self._graph.neighbors(table):
+                if neighbor not in expanded:
+                    expanded.append(neighbor)
+        return expanded
+
+    def _prune_by_token_budget(self, candidates: List[str], budget_tokens: int) -> List[str]:
+        """Keep ordered candidates within ``budget_tokens``, forcing at least the top table."""
+        selected_tables: List[str] = []
+        current_tokens = 0
+        for table in candidates:
+            table_tokens = self._estimate_table_tokens(table) + 5
+            if current_tokens + table_tokens <= budget_tokens:
+                selected_tables.append(table)
+                current_tokens += table_tokens
+            elif not selected_tables:
+                selected_tables.append(table)
+                current_tokens += table_tokens
+                logger.warning(
+                    f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})"
+                )
+        logger.info(
+            f"Retrieved {len(selected_tables)}/{len(candidates)} tables "
+            f"within budget of {budget_tokens} tokens (est: {current_tokens})"
+        )
+        return selected_tables
 
     def retrieve(
         self,
@@ -124,53 +195,12 @@ class SchemaRetriever:
         Returns:
             Ordered list of table names (most relevant first).
         """
-        query_tokens = _tokenize(nl_query)
-        if not query_tokens:
-            logger.debug("No meaningful tokens in query — falling back to most connected tables")
-            candidates = self._graph.most_connected_tables(limit=top_k)
-        else:
-            scores: Dict[str, float] = {}
-            for table_name, tf in self._tf.items():
-                score = self._cosine_score(query_tokens, tf)
-                if score > 0:
-                    scores[table_name] = score
-
-            if not scores:
-                logger.debug("No tables matched query — falling back to most connected tables")
-                candidates = self._graph.most_connected_tables(limit=top_k)
-            else:
-                candidates = sorted(scores, key=lambda t: scores[t], reverse=True)[:top_k]
-
+        candidates = self._select_seed_tables(nl_query, top_k)
         if expand_neighbors:
-            expanded: List[str] = list(candidates)
-            for table in candidates:
-                for neighbor in self._graph.neighbors(table):
-                    if neighbor not in expanded:
-                        expanded.append(neighbor)
-            candidates = expanded
-
+            candidates = self._expand_fk_neighbors(candidates)
         if budget_tokens is None:
             return candidates
-
-        # Prune candidates to fit within budget_tokens
-        selected_tables: List[str] = []
-        current_tokens = 0
-        for table in candidates:
-            table_tokens = self._estimate_table_tokens(table)
-            # Add some overhead for joins (e.g. 5 tokens per table)
-            table_tokens += 5
-            
-            if current_tokens + table_tokens <= budget_tokens:
-                selected_tables.append(table)
-                current_tokens += table_tokens
-            elif not selected_tables:
-                # Force-include at least the first (most relevant) table
-                selected_tables.append(table)
-                current_tokens += table_tokens
-                logger.warning(f"Forcing first table {table} despite exceeding token budget ({current_tokens} > {budget_tokens})")
-        
-        logger.info(f"Retrieved {len(selected_tables)}/{len(candidates)} tables within budget of {budget_tokens} tokens (est: {current_tokens})")
-        return selected_tables
+        return self._prune_by_token_budget(candidates, budget_tokens)
 
     # ------------------------------------------------------------------
     # Scoring helpers
@@ -178,10 +208,14 @@ class SchemaRetriever:
 
     def _idf(self, token: str) -> float:
         """Inverse document frequency with smoothing."""
+        if token in self._idf_cache:
+            return self._idf_cache[token]
         df = self._df.get(token, 0)
         if df == 0:
             return 0.0
-        return math.log((1 + self._num_tables) / (1 + df)) + 1
+        val = math.log((1 + self._num_tables) / (1 + df)) + 1
+        self._idf_cache[token] = val
+        return val
 
     def _cosine_score(self, query_tokens: List[str], doc_tf: Counter) -> float:
         """TF-IDF cosine similarity between *query_tokens* and a doc vector."""
@@ -190,13 +224,16 @@ class SchemaRetriever:
         query_norm_sq = 0.0
         doc_norm_sq = 0.0
 
-        all_terms = set(query_tf) | set(doc_tf)
-        for term in all_terms:
+        for term, q_count in query_tf.items():
             idf = self._idf(term)
-            q_weight = query_tf.get(term, 0) * idf
-            d_weight = doc_tf.get(term, 0) * idf
-            dot += q_weight * d_weight
+            q_weight = q_count * idf
             query_norm_sq += q_weight ** 2
+            d_count = doc_tf.get(term, 0)
+            if d_count:
+                dot += q_weight * (d_count * idf)
+
+        for term, d_count in doc_tf.items():
+            d_weight = d_count * self._idf(term)
             doc_norm_sq += d_weight ** 2
 
         if query_norm_sq == 0 or doc_norm_sq == 0:

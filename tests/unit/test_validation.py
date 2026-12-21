@@ -6,12 +6,14 @@ Tests all validation functions to ensure production-ready input handling.
 
 import os
 import tempfile
-from unittest.mock import patch
+import time
+from unittest.mock import MagicMock, patch
 
 from teshq.core.validation import (
     CLIValidator,
     ConfigValidator,
     ValidationError,
+    resolve_llm_provider,
     validate_environment,
     validate_production_readiness,
 )
@@ -340,3 +342,95 @@ class TestValidationError:
         assert str(error) == "Test message"
         assert error.field is None
         assert error.message == "Test message"
+
+
+class TestLiveLLMValidation:
+    """Test live LLM connectivity verification across Azure, Google, and Local GGUF."""
+
+    def test_resolve_llm_provider_matches_auto_detection(self):
+        assert resolve_llm_provider({"LLM_PROVIDER": "azure"}) == "azure"
+        assert resolve_llm_provider({"LLM_PROVIDER": "local"}) == "local"
+        assert resolve_llm_provider({
+            "AZURE_OPENAI_API_KEY": "k",
+            "AZURE_OPENAI_ENDPOINT": "https://x",
+        }) == "azure"
+        assert resolve_llm_provider({"LOCAL_MODEL_PATH": "/m.gguf"}) == "local"
+        assert resolve_llm_provider({"GEMINI_API_KEY": "AIza" + "A" * 35}) == "google"
+
+    def test_validate_llm_connection_azure_sends_live_invoke(self):
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content="OK")
+        cfg = {
+            "LLM_PROVIDER": "azure",
+            "AZURE_OPENAI_API_KEY": "secret-az-key",
+            "AZURE_OPENAI_ENDPOINT": "https://demo.openai.azure.com/",
+            "AZURE_OPENAI_DEPLOYMENT": "DeepSeek-V4-Flash",
+        }
+        with patch("teshq.core.llm_factory.build_llm", return_value=mock_llm) as mock_build:
+            ok, msg = ConfigValidator.validate_llm_connection(cfg, timeout=5.0)
+        assert ok is True
+        assert "azure" in msg.lower()
+        assert "DeepSeek-V4-Flash" in msg
+        mock_build.assert_called_once()
+        mock_llm.invoke.assert_called_once()
+
+    def test_validate_llm_connection_google_classifies_errors_and_redacts_secret(self):
+        secret = "AIza" + "SecretKey1234567890123456789012345"
+        cfg = {"LLM_PROVIDER": "google", "GEMINI_API_KEY": secret, "GEMINI_MODEL": "gemini-2.0-flash"}
+
+        mock_401 = MagicMock()
+        mock_401.invoke.side_effect = RuntimeError(f"401 Unauthorized for key {secret}")
+        with patch("teshq.core.llm_factory.build_llm", return_value=mock_401):
+            ok, msg = ConfigValidator.validate_llm_connection(cfg, timeout=5.0)
+        assert ok is False
+        assert "authentication failed" in msg.lower()
+        assert secret not in msg
+
+        mock_404 = MagicMock()
+        mock_404.invoke.side_effect = RuntimeError("404 model not found")
+        with patch("teshq.core.llm_factory.build_llm", return_value=mock_404):
+            ok, msg = ConfigValidator.validate_llm_connection(cfg, timeout=5.0)
+        assert ok is False
+        assert "not found" in msg.lower()
+
+        mock_429 = MagicMock()
+        mock_429.invoke.side_effect = RuntimeError("429 ResourceExhausted quota")
+        with patch("teshq.core.llm_factory.build_llm", return_value=mock_429):
+            ok, msg = ConfigValidator.validate_llm_connection(cfg, timeout=5.0)
+        assert ok is False
+        assert "429" in msg or "quota" in msg.lower()
+
+    def test_validate_llm_connection_handles_timeout(self):
+        mock_slow = MagicMock()
+
+        def _slow_invoke(_msgs):
+            time.sleep(0.25)
+            return MagicMock(content="OK")
+
+        mock_slow.invoke.side_effect = _slow_invoke
+        cfg = {
+            "LLM_PROVIDER": "azure",
+            "AZURE_OPENAI_API_KEY": "k",
+            "AZURE_OPENAI_ENDPOINT": "https://x",
+            "AZURE_OPENAI_DEPLOYMENT": "gpt-4o",
+        }
+        with patch("teshq.core.llm_factory.build_llm", return_value=mock_slow):
+            ok, msg = ConfigValidator.validate_llm_connection(cfg, timeout=0.05)
+        assert ok is False
+        assert "timed out" in msg.lower()
+
+    def test_validate_llm_connection_local_loads_generates_and_unloads(self, tmp_path):
+        gguf = tmp_path / "mini.gguf"
+        gguf.write_bytes(b"gguf")
+        mock_runtime = MagicMock()
+        mock_runtime.generate.return_value = MagicMock(text="OK", latency_ms=42.0)
+        cfg = {"LLM_PROVIDER": "local", "LOCAL_MODEL_PATH": str(gguf)}
+        with patch("teshq.core.validation.importlib.util.find_spec", return_value=object()), patch(
+            "teshq.core.inference.InferenceRuntime", return_value=mock_runtime
+        ):
+            ok, msg = ConfigValidator.validate_llm_connection(cfg)
+        assert ok is True
+        assert "mini.gguf" in msg
+        mock_runtime.load.assert_called_once()
+        mock_runtime.generate.assert_called_once()
+        mock_runtime.unload.assert_called_once()

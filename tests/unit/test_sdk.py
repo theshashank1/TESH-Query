@@ -230,3 +230,34 @@ class TestTeshQueryExtensions:
         assert "sqlite" in cats["Relational Databases"]
         assert "cassandra" in cats["NoSQL & Specialized"]
 
+    def test_tesh_query_local_provider_init(self):
+        """Verify TeshQuery initializes cleanly with provider='local' without cloud API keys."""
+        from teshq.api import TeshQuery
+
+        client = TeshQuery(db_url="sqlite:///test.db", provider="local")
+        assert client._provider == "local"
+        assert client.db_url == "sqlite:///test.db"
+        assert client.engine._provider == "local"
+
+    def test_session_ask_captures_sql_on_error(self):
+        """Verify TeshChatSession.ask retains failing SQL and parameters in ChatTurn."""
+        from unittest.mock import MagicMock
+        from teshq.session import TeshChatSession
+
+        mock_client = MagicMock()
+        exc = RuntimeError("Database column does not exist")
+        exc.sql = "SELECT invalid_col FROM users"
+        exc.parameters = {"param1": 42}
+        mock_client.query_advanced.side_effect = exc
+
+        session = TeshChatSession(client=mock_client)
+        with pytest.raises(RuntimeError):
+            session.ask("Show invalid column")
+
+        assert len(session.history) == 1
+        turn = session.last_turn
+        assert turn is not None
+        assert turn.success is False
+        assert turn.sql == "SELECT invalid_col FROM users"
+        assert turn.parameters == {"param1": 42}
+        assert "Database column does not exist" in turn.error

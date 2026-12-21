@@ -43,6 +43,15 @@ def _parse_ts(ts_val: Any) -> Optional[datetime]:
         return None
 
 
+def _infer_provider(model: str) -> str:
+    ml = (model or "").lower()
+    if "gemini" in ml:
+        return "google"
+    if any(tag in ml for tag in ("local", "gguf", "qwen")):
+        return "local"
+    return "azure"
+
+
 def get_summary() -> Dict[str, Any]:
     """Return an aggregated analytics summary for `teshq analytics show`."""
     all_events = load_events()
@@ -51,14 +60,23 @@ def get_summary() -> Dict[str, Any]:
     commands = [e for e in all_events if e.get("event_type") == "command_invoked"]
     errors = [e for e in all_events if e.get("event_type") == "error"]
 
-    total_tokens = sum(e.get("tokens", 0) for e in queries)
-    prompt_tokens = sum(e.get("prompt_tokens", 0) for e in queries)
-    completion_tokens = sum(e.get("completion_tokens", 0) for e in queries)
+    def _num(val: Any) -> float:
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+
+    def _latency(event: Dict[str, Any]) -> float:
+        val = event.get("total_ms")
+        if val is None:
+            val = event.get("exec_ms")
+        return _num(val)
+
+    total_tokens = int(sum(_num(e.get("tokens")) for e in queries))
+    prompt_tokens = int(sum(_num(e.get("prompt_tokens")) for e in queries))
+    completion_tokens = int(sum(_num(e.get("completion_tokens")) for e in queries))
     successful_queries = sum(1 for e in queries if e.get("success"))
     failed_queries = len(queries) - successful_queries
 
     avg_latency = (
-        sum(e.get("total_ms", e.get("exec_ms", 0)) for e in queries) / len(queries)
+        sum(_latency(e) for e in queries) / len(queries)
         if queries
         else 0
     )
@@ -68,16 +86,15 @@ def get_summary() -> Dict[str, Any]:
         from teshq.telemetry.pricing import TokenPricingCalculator
         total_cost = 0.0
         for e in queries:
-            model = e.get("model", "")
-            provider = e.get("provider", "")
-            if not provider:
-                # Infer provider from model name
-                provider = "google" if "gemini" in model.lower() else "azure"
-            p_tokens = e.get("prompt_tokens", 0)
-            c_tokens = e.get("completion_tokens", 0)
+            model = e.get("model") or ""
+            provider = e.get("provider") or _infer_provider(model)
+            p_tokens = int(_num(e.get("prompt_tokens")))
+            c_tokens = int(_num(e.get("completion_tokens")))
             cost = TokenPricingCalculator.calculate_cost(provider, model, p_tokens, c_tokens)
             total_cost += cost if cost is not None else 0.0
-    except Exception:
+    except Exception as exc:
+        from teshq.utils.logging import logger
+        logger.debug("Failed to calculate token pricing cost", error=str(exc))
         total_cost = 0.0
 
     # Command breakdown
@@ -90,7 +107,7 @@ def get_summary() -> Dict[str, Any]:
     provider_counts: Dict[str, int] = {}
     model_counts: Dict[str, int] = {}
     for q in queries:
-        prov = q.get("provider") or ("google" if "gemini" in q.get("model", "").lower() else "azure")
+        prov = q.get("provider") or _infer_provider(q.get("model", ""))
         provider_counts[prov] = provider_counts.get(prov, 0) + 1
         model = q.get("model", "unknown")
         if model:

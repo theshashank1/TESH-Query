@@ -15,7 +15,7 @@ When resolving any configuration parameter, TESH-Query queries sources in strict
 2. System Environment Variables          (e.g. export DATABASE_URL="...")
                      │
                      ▼
-3. Local Dotenv Secrets                  (~/.teshq/.env)
+3. Local Dotenv Secrets                  (~/.teshq/.teshq.env)
                      │
                      ▼
 4. Non-Secret YAML Configuration         (~/.teshq/config.yaml)
@@ -28,7 +28,7 @@ When resolving any configuration parameter, TESH-Query queries sources in strict
 
 ## 🔒 Configuration Categories
 
-### 1. Secrets (Stored in `~/.teshq/.env`)
+### 1. Secrets (Stored in `~/.teshq/.teshq.env`)
 
 Sensitive credentials and tokens are stored in the user's home directory with restrictive POSIX file permissions (`0600`):
 
@@ -69,15 +69,16 @@ Guides you through database connectivity testing and AI provider selection inter
 
 ```bash
 teshq config --db          # Prompts for database connection string
-teshq config --gemini      # Prompts for Gemini API key
-teshq config --azure       # Prompts for Azure endpoint, key, and deployment
-teshq config --local       # Prompts for local GGUF model path
+teshq config --ai          # Interactive AI provider selector (Gemini / Azure / Local)
+teshq config --llm-provider google --gemini-api-key <KEY>
+teshq config --llm-provider azure --azure-endpoint <URL> --azure-deployment <NAME> --azure-api-key <KEY>
+teshq config --llm-provider local --local-model-path ~/.teshq/models/model.gguf
 ```
 
 ### 3. Inspecting Active Settings (Credential Masking)
 
 ```bash
-teshq config --show
+teshq config --status
 ```
 *All passwords, secrets, and auth tokens are masked with `***`.*
 

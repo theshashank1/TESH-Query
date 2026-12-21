@@ -17,7 +17,7 @@ from rich.text import Text
 from teshq.cli.ui.theme import (
     Colors,
     Icons,
-    ROUNDED_BOX,
+    OPENCODE_LEFT_BOX,
     console,
 )
 
@@ -54,19 +54,20 @@ def render_hero_banner(
     Inspired by OpenCode / Antigravity minimal aesthetic.
     """
     banner = Text()
-    banner.append(" ⟡  ", style=f"bold {Colors.PRIMARY_HOVER}")
+    banner.append(" ◆ ", style=f"bold {Colors.PRIMARY_HOVER}")
     banner.append("TESH", style=f"bold {Colors.TEXT_PRIMARY}")
     banner.append("·", style=f"bold {Colors.PRIMARY}")
     banner.append("Query", style=f"bold {Colors.TEXT_PRIMARY}")
-    banner.append(f"  v{version}", style=f"dim {Colors.TEXT_TERTIARY}")
-    banner.append(f"   {Icons.bullet()}   ", style=f"{Colors.TEXT_GHOST}")
-    banner.append("Autonomous Natural Language SQL Engine\n", style=f"{Colors.TEXT_SECONDARY}")
-    banner.append(f"    {subtitle}", style=f"dim {Colors.TEXT_TERTIARY}")
+    banner.append(f"  v{version}", style=Colors.TEXT_MUTED)
+    banner.append(f"   {Icons.bullet()}   ", style=Colors.TEXT_GHOST)
+    banner.append("Natural Language SQL Engine\n", style=Colors.TEXT_TERTIARY)
+    banner.append(f"   {subtitle}", style=Colors.TEXT_MUTED)
 
     return Panel(
         banner,
         border_style=Colors.BORDER_FOCUS,
-        box=ROUNDED_BOX,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=(0, 2),
         expand=False,
     )
@@ -121,7 +122,31 @@ def print_hud(
 #  SUGGESTED PROMPTS — Anti-blank-slate
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
+def build_contextual_prompts(table_names: Optional[List[str]] = None) -> List[str]:
+    """Generate 3 approachable starter questions from actual cached schema table names."""
+    clean_tables = [t for t in (table_names or []) if isinstance(t, str) and t.strip()]
+    if not clean_tables:
+        return [
+            "Show me top 5 customers by total revenue",
+            "Which products are low on inventory or out of stock?",
+            "Compare monthly orders this quarter vs last quarter",
+        ]
+    first = clean_tables[0]
+    prompts = [f"Show the first 10 rows from {first}"]
+    if len(clean_tables) >= 2:
+        second = clean_tables[1]
+        prompts.append(f"Compare record counts between {first} and {second}")
+        prompts.append(f"Summarize key metrics across {first} and {second}")
+    else:
+        prompts.append(f"How many total rows are in {first}?")
+        prompts.append(f"Summarize distinct distributions in {first}")
+    return prompts
+
+
+def print_suggested_prompts(
+    prompts: Optional[List[str]] = None,
+    table_names: Optional[List[str]] = None,
+) -> None:
     """
     Display example queries to eliminate blank-slate anxiety.
 
@@ -129,19 +154,15 @@ def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
     communicates "you can type things like this."
     """
     if not prompts:
-        prompts = [
-            "Show me top 5 customers by total revenue",
-            "Which products are low on inventory or out of stock?",
-            "Compare monthly orders this quarter vs last quarter",
-        ]
+        prompts = build_contextual_prompts(table_names)
 
     console.print()
     console.print(
-        f"  [{Colors.TEXT_TERTIARY}]Ask anything in natural English:[/{Colors.TEXT_TERTIARY}]"
+        f"  [{Colors.TEXT_TERTIARY}]Ask anything in plain English:[/{Colors.TEXT_TERTIARY}]"
     )
     for prompt in prompts:
         console.print(
-            f"    [{Colors.PRIMARY_HOVER}]◇[/{Colors.PRIMARY_HOVER}] "
+            f"    [{Colors.PRIMARY_HOVER}]{Icons.prompt()}[/{Colors.PRIMARY_HOVER}] "
             f"[{Colors.TEXT_SECONDARY}]\"{prompt}\"[/{Colors.TEXT_SECONDARY}]"
         )
     console.print()
@@ -151,7 +172,8 @@ def print_suggested_prompts(prompts: Optional[List[str]] = None) -> None:
         f"[bold {Colors.PRIMARY}]/tables[/bold {Colors.PRIMARY}] {Icons.separator()} "
         f"[bold {Colors.PRIMARY}]/sql[/bold {Colors.PRIMARY}] {Icons.separator()} "
         f"[bold {Colors.PRIMARY}]/export[/bold {Colors.PRIMARY}] {Icons.separator()} "
-        f"[bold {Colors.PRIMARY}]/clear[/bold {Colors.PRIMARY}]"
+        f"[bold {Colors.PRIMARY}]/clear[/bold {Colors.PRIMARY}] {Icons.separator()} "
+        f"[bold {Colors.PRIMARY}]/exit[/bold {Colors.PRIMARY}]"
         f"[/{Colors.TEXT_MUTED}]"
     )
 
@@ -175,7 +197,9 @@ def print_cognitive_step(
     )
 
     text = Text()
-    text.append(f"  {bar} ", style="")
+    text.append("  ")
+    text.append_text(Text.from_markup(bar))
+    text.append(" ")
     text.append(f" {title} ", style=f"bold {Colors.TEXT_PRIMARY}")
     if detail:
         text.append(f"— {detail}", style=f"dim {Colors.TEXT_TERTIARY}")

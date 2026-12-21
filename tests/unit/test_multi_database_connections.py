@@ -5,6 +5,11 @@ Verifies named connection lifecycle, independent SQLAlchemy engine pools,
 credential masking, environment variable resolution, and engine disposal.
 """
 
+import json
+import os
+from pathlib import Path
+import sqlite3
+
 import pytest
 
 from teshq.core.connection import (
@@ -348,3 +353,485 @@ class TestConnectionManagerLifecycle:
         assert res2.success is True
         assert len(engine._retrievers) == 1
         assert next(iter(engine._retrievers.values())) is first_retriever
+
+    def test_save_connections_protects_dollar_passwords_and_query_tokens_and_cleans_secrets(
+        self, manager, tmp_path, monkeypatch
+    ):
+        test_env = tmp_path / ".teshq.env"
+        test_yaml = tmp_path / "connections.yaml"
+        monkeypatch.setattr("teshq.config.secrets.SECRETS_FILE", test_env)
+        monkeypatch.setattr("teshq.config.paths.CONNECTIONS_FILE", test_yaml)
+        monkeypatch.setattr("teshq.core.connection.CONNECTIONS_FILE", test_yaml)
+        monkeypatch.setattr("teshq.core.connection.ensure_teshq_dir", lambda: tmp_path)
+
+        dollar_url = "postgresql://dbuser:p@ss$word123@remotehost:5432/appdb"
+        token_url = "clickhouse://user@ch.example.com:9000/analytics?token=tok_secret_999"
+        manager.add_connection(name="pg_dollar", db_url=dollar_url, persist=True)
+        manager.add_connection(name="ch_token", db_url=token_url, persist=True)
+
+        yaml_text = test_yaml.read_text(encoding="utf-8")
+        assert "p@ss$word123" not in yaml_text
+        assert "tok_secret_999" not in yaml_text
+        assert "${TESHQ_DB_PG_DOLLAR_URL}" in yaml_text
+        assert "${TESHQ_DB_CH_TOKEN_URL}" in yaml_text
+
+        env_text = test_env.read_text(encoding="utf-8")
+        assert "TESHQ_DB_PG_DOLLAR_URL=" in env_text
+        assert "TESHQ_DB_CH_TOKEN_URL=" in env_text
+
+        manager.remove_connection("pg_dollar", persist=True)
+        env_after = test_env.read_text(encoding="utf-8")
+        assert "TESHQ_DB_PG_DOLLAR_URL=" not in env_after
+        assert "TESHQ_DB_CH_TOKEN_URL=" in env_after
+
+    def test_load_saved_connections_normalizes_single_default_and_dialect_enum(self, tmp_path):
+        from teshq.core.dialect import SQLDialect
+
+        yaml_file = tmp_path / "connections.yaml"
+        yaml_file.write_text(
+            "connections:\n"
+            "  first:\n"
+            "    db_url: sqlite:///a.sqlite\n"
+            "    dialect: SQLite\n"
+            "    is_default: true\n"
+            "  second:\n"
+            "    db_url: postgresql://u:p@host/db\n"
+            "    dialect: PostgreSQL\n"
+            "    is_default: false\n"
+            "default_connection: second\n",
+            encoding="utf-8",
+        )
+        mgr = ConnectionManager(auto_load=False)
+        mgr._load_saved_connections(file_path=yaml_file)
+        assert mgr.get_named_connection("first").is_default is False
+        assert mgr.get_named_connection("second").is_default is True
+        assert mgr.get_named_connection("default").name == "second"
+        assert isinstance(mgr.get_named_connection("second").dialect, SQLDialect)
+
+    def test_byoe_custom_engine_and_named_pool_reused(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.pool import QueuePool
+        from teshq.core.connection import connection_manager
+        from teshq.core.engine import TeshEngine
+        from teshq.core.models import QueryPlan, SQLQuery
+
+        connection_manager.clear_all()
+        mem_engine = create_engine("sqlite:///:memory:")
+        with mem_engine.begin() as c:
+            c.execute(text("CREATE TABLE metrics (id INT PRIMARY KEY, score INT);"))
+            c.execute(text("INSERT INTO metrics VALUES (1, 42);"))
+
+        mock_client = MagicMock()
+        mock_client.generate_plan.return_value = QueryPlan(
+            tables=["metrics"], filters=[], aggregations=[], joins_needed=[]
+        )
+        mock_client.generate_sql.return_value = SQLQuery(
+            query="SELECT id, score FROM metrics;", parameters={}
+        )
+
+        try:
+            eng = TeshEngine(
+                engine=mem_engine,
+                connection_name="mem_metrics",
+                api_key="test_key",
+                provider="google",
+            )
+            monkeypatch.setattr(eng, "_get_llm_client", lambda: mock_client)
+            res = eng.query("list metrics")
+            assert res.success is True
+            assert res.rows == [{"id": 1, "score": 42}]
+            info = connection_manager.get_connection_info("mem_metrics")
+            assert info == {"status": "connected", "pool_class": "SingletonThreadPool"}
+
+            file_db = tmp_path / "file_pool.sqlite"
+            connection_manager.get_engine(f"sqlite:///{file_db}", engine_name="file_pool")
+            assert connection_manager.get_connection_info("file_pool") == {
+                "status": "connected",
+                "pool_class": "NullPool",
+            }
+
+            queued_engine = create_engine("sqlite://", poolclass=QueuePool)
+            try:
+                connection_manager._engines["queued_mem:mem"] = queued_engine
+                qinfo = connection_manager.get_connection_info("queued_mem")
+                assert qinfo["status"] == "connected"
+                assert qinfo["pool_class"] == "QueuePool"
+                assert isinstance(qinfo["pool_size"], int)
+            finally:
+                connection_manager._engines.pop("queued_mem:mem", None)
+                queued_engine.dispose()
+        finally:
+            connection_manager.clear_all()
+            mem_engine.dispose()
+
+    def test_engine_local_provider_switches_dialect_per_connection(self, tmp_path):
+        from unittest.mock import MagicMock
+        from teshq.core.dialect import SQLDialect
+        from teshq.core.engine import TeshEngine
+
+        db1 = tmp_path / "base.sqlite"
+        db1.touch()
+        eng = TeshEngine(db_url=f"sqlite:///{db1}", provider="local")
+        eng._local_runtime = MagicMock()
+        local_client = eng._get_llm_client_for_connection(
+            SQLDialect.MYSQL, "mysql+pymysql://u:p@host:3306/shop"
+        )
+        assert local_client._dialect == SQLDialect.MYSQL
+
+    def test_cli_query_with_connection_uses_named_connection_not_env_db_url(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from typer.testing import CliRunner
+        from teshq.cli.query import app as query_app
+        from teshq.core.connection import connection_manager
+        from teshq.core.dialect import SQLDialect
+
+        connection_manager.clear_all()
+        db_default = tmp_path / "env_default.sqlite"
+        db_target = tmp_path / "target.sqlite"
+        for p in (db_default, db_target):
+            with sqlite3.connect(p) as c:
+                c.execute("CREATE TABLE t (id INT);")
+
+        connection_manager.add_connection("target_conn", f"sqlite:///{db_target}")
+        dry_res = SimpleNamespace(
+            success=True, rows=[], sql="SELECT id FROM t", parameters={},
+            plan=None, plan_latency_ms=1, sql_latency_ms=1, exec_latency_ms=0,
+            total_tokens=1, cost_estimate_usd=0.0, dry_run=True,
+        )
+        try:
+            with (
+                patch("teshq.cli.query.get_db_url", return_value=f"sqlite:///{db_default}"),
+                patch("teshq.cli.query.TeshEngine") as MockEng,
+            ):
+                MockEng.return_value._dialect = SQLDialect.SQLITE
+                MockEng.return_value.query.return_value = dry_res
+                res = CliRunner().invoke(query_app, ["show t", "-c", "target_conn", "--dry-run"])
+            assert res.exit_code == 0
+            assert MockEng.call_args.kwargs["db_url"] is None
+            assert MockEng.call_args.kwargs["connection_name"] == "target_conn"
+        finally:
+            connection_manager.clear_all()
+
+    def test_sdk_remove_non_default_connection_and_overwrite_invalidation(self, tmp_path):
+        from unittest.mock import patch
+        from teshq.api import TeshQuery
+        from teshq.core.connection import connection_manager
+
+        connection_manager.clear_all()
+        main_db = tmp_path / "main.sqlite"
+        extra_db = tmp_path / "extra.sqlite"
+        main_db.touch()
+        extra_db.touch()
+        main_url = f"sqlite:///{main_db}"
+        extra_url = f"sqlite:///{extra_db}"
+
+        try:
+            with patch("teshq.api.get_config", return_value={"DATABASE_URL": main_url}):
+                client = TeshQuery(db_url=main_url, gemini_api_key="test-key")
+                client.add_connection("extra", extra_url, is_default=False)
+                client._engine = object()
+                client.add_connection("extra", extra_url, overwrite=True)
+                assert client._engine is None
+                client.remove_connection("extra")
+                assert client.db_url == main_url
+        finally:
+            connection_manager.clear_all()
+
+
+class TestMultiDatabaseCLICommands:
+    """End-to-end verification that every CLI & REPL command works across N databases."""
+
+    @staticmethod
+    def _create_sqlite_db(path: Path, ddl: str, rows: list[str]) -> str:
+        conn = sqlite3.connect(str(path))
+        conn.execute(ddl)
+        for stmt in rows:
+            conn.execute(stmt)
+        conn.commit()
+        conn.close()
+        return f"sqlite:///{path}"
+
+    @staticmethod
+    def _isolate_teshq_store(tmp_path: Path, monkeypatch) -> None:
+        env_file = tmp_path / ".teshq.env"
+        conn_file = tmp_path / "connections.yaml"
+        schema_dir = tmp_path / "schema"
+        schema_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr("teshq.config.paths.TESHQ_DIR", tmp_path)
+        monkeypatch.setattr("teshq.config.paths.ensure_teshq_dir", lambda: tmp_path)
+        monkeypatch.setattr("teshq.core.connection.ensure_teshq_dir", lambda: tmp_path)
+        monkeypatch.setattr("teshq.config.paths.SECRETS_FILE", env_file)
+        monkeypatch.setattr("teshq.config.secrets.SECRETS_FILE", env_file)
+        monkeypatch.setattr("teshq.config.paths.CONNECTIONS_FILE", conn_file)
+        monkeypatch.setattr("teshq.core.connection.CONNECTIONS_FILE", conn_file)
+        monkeypatch.setattr("teshq.config.paths.SCHEMA_DIR", schema_dir)
+        monkeypatch.setattr("teshq.cli.db.SCHEMA_DIR", schema_dir)
+        monkeypatch.setattr("teshq.core.introspect.SCHEMA_DIR", schema_dir)
+
+    def test_many_databases_db_commands(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+        from teshq.cli.db import app as db_app
+        from teshq.core.connection import connection_manager
+
+        connection_manager.clear_all()
+        self._isolate_teshq_store(tmp_path, monkeypatch)
+
+        urls = []
+        for idx in range(1, 5):
+            db_path = tmp_path / f"db_{idx}.sqlite"
+            url = self._create_sqlite_db(
+                db_path,
+                f"CREATE TABLE items_{idx} (id INTEGER PRIMARY KEY, label TEXT);",
+                [f"INSERT INTO items_{idx} VALUES ({idx}, 'item_{idx}');"],
+            )
+            urls.append((f"db{idx}", db_path, url))
+
+        runner = CliRunner()
+        try:
+            res1 = runner.invoke(db_app, ["connection", "add", "db1", urls[0][2], "--default", "--desc", "First DB"])
+            assert res1.exit_code == 0
+            res2 = runner.invoke(
+                db_app,
+                ["connection", "add", "db2", "--db-type", "sqlite", "--database", str(urls[1][1]), "--test"],
+            )
+            assert res2.exit_code == 0
+            for name, _p, url in urls[2:]:
+                assert runner.invoke(db_app, ["connection", "add", name, url]).exit_code == 0
+
+            res_list = runner.invoke(db_app, ["connection", "list"])
+            assert res_list.exit_code == 0
+            for idx in range(1, 5):
+                assert f"db{idx}" in res_list.stdout
+
+            res_test_all = runner.invoke(db_app, ["connection", "test", "--all"])
+            assert res_test_all.exit_code == 0
+            assert "All 4 database connection(s) succeeded." in res_test_all.stdout
+
+            res_show = runner.invoke(db_app, ["connection", "show", "db2"])
+            assert res_show.exit_code == 0
+            assert "db2" in res_show.stdout
+
+            res_introspect = runner.invoke(db_app, ["introspect", "--all-connections", "--json"])
+            assert res_introspect.exit_code == 0
+            parsed = json.loads(res_introspect.stdout)
+            assert set(parsed.keys()) == {"db1", "db2", "db3", "db4"}
+            assert "items_4" in parsed["db4"]["tables"]
+
+            res_explore = runner.invoke(db_app, ["explore", "-c", "db1", "-c", "db2"])
+            assert res_explore.exit_code == 0
+            assert "items_1" in res_explore.stdout
+            assert "items_2" in res_explore.stdout
+
+            res_preview = runner.invoke(db_app, ["preview", "items_3", "-c", "db3", "-n", "1"])
+            assert res_preview.exit_code == 0
+            assert "item_3" in res_preview.stdout
+        finally:
+            connection_manager.clear_all()
+
+    def test_config_cli_named_connections_and_validate_all(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        from typer.testing import CliRunner
+        from teshq.cli.config import app as config_app
+        from teshq.core.connection import connection_manager
+
+        connection_manager.clear_all()
+        self._isolate_teshq_store(tmp_path, monkeypatch)
+
+        db_a = tmp_path / "cfg_a.sqlite"
+        db_b = tmp_path / "cfg_b.sqlite"
+        self._create_sqlite_db(db_a, "CREATE TABLE t1 (id INTEGER PRIMARY KEY);", [])
+        self._create_sqlite_db(db_b, "CREATE TABLE t2 (id INTEGER PRIMARY KEY);", [])
+        out_dir = tmp_path / "out"
+        store_dir = tmp_path / "store"
+        out_dir.mkdir()
+        store_dir.mkdir()
+
+        runner = CliRunner()
+        try:
+            r1 = runner.invoke(config_app, ["-c", "primary_db", "--db-url", f"sqlite:///{db_a}", "--default"])
+            assert r1.exit_code == 0
+            r2 = runner.invoke(
+                config_app,
+                ["-c", "secondary_db", "--db-type", "sqlite", "--db-name", str(db_b)],
+            )
+            assert r2.exit_code == 0
+            assert set(connection_manager._connections.keys()) == {"primary_db", "secondary_db"}
+
+            cfg_dict = {
+                "LLM_PROVIDER": "google",
+                "GEMINI_API_KEY": "AIza" + ("A" * 35),
+                "GEMINI_MODEL": "gemini-2.0-flash-lite",
+                "OUTPUT_PATH": str(out_dir),
+                "FILE_STORE_PATH": str(store_dir),
+            }
+            with (
+                patch("teshq.cli.config.get_config_with_source", return_value=(cfg_dict, {})),
+                patch("teshq.core.validation.ConfigValidator.validate_llm_connection", return_value=(True, "LLM OK")),
+            ):
+                r_status = runner.invoke(config_app, ["--status"])
+                assert r_status.exit_code == 0
+                assert "primary_db*" in r_status.stdout
+                assert "secondary_db" in r_status.stdout
+
+                r_val = runner.invoke(config_app, ["validate", "--all-connections"])
+                assert r_val.exit_code == 0
+                assert "primary_db" in r_val.stdout
+                assert "secondary_db" in r_val.stdout
+        finally:
+            connection_manager.clear_all()
+
+    def test_federation_synthesize_and_cli_query_three_databases(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+        from typer.testing import CliRunner
+        from teshq.api import TeshQuery
+        from teshq.cli.query import app as query_app
+        from teshq.core.connection import connection_manager
+        from teshq.core.models import QueryPlan, SQLQuery
+
+        connection_manager.clear_all()
+        self._isolate_teshq_store(tmp_path, monkeypatch)
+
+        crm_url = self._create_sqlite_db(
+            tmp_path / "crm.sqlite",
+            "CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, name TEXT);",
+            ["INSERT INTO customers VALUES (1, 'Alice');", "INSERT INTO customers VALUES (2, 'Bob');"],
+        )
+        bill_url = self._create_sqlite_db(
+            tmp_path / "bill.sqlite",
+            "CREATE TABLE invoices (customer_id INTEGER, total REAL);",
+            ["INSERT INTO invoices VALUES (1, 150.0);"],
+        )
+        supp_url = self._create_sqlite_db(
+            tmp_path / "supp.sqlite",
+            "CREATE TABLE tickets (customer_id INTEGER, open_count INTEGER);",
+            ["INSERT INTO tickets VALUES (1, 3);"],
+        )
+
+        class _FakeFedClient:
+            def __init__(self, sql: str, tables: list[str]):
+                self._sql = sql
+                self._tables = tables
+
+            def generate_plan(self, *_args, **_kwargs):
+                return QueryPlan(tables=self._tables, filters=[], aggregations=[], joins_needed=[])
+
+            def generate_sql(self, *_args, **_kwargs):
+                return SQLQuery(query=self._sql, parameters={})
+
+        fake_clients = {
+            crm_url: _FakeFedClient("SELECT customer_id, name FROM customers", ["customers"]),
+            bill_url: _FakeFedClient("SELECT customer_id, total FROM invoices", ["invoices"]),
+            supp_url: _FakeFedClient("SELECT customer_id, open_count FROM tickets", ["tickets"]),
+        }
+
+        try:
+            connection_manager.add_connection("crm", crm_url, is_default=True)
+            connection_manager.add_connection("billing", bill_url)
+            connection_manager.add_connection("support", supp_url)
+
+            client = TeshQuery(gemini_api_key="test-key", db_url=crm_url)
+            with patch.object(
+                client.engine,
+                "_get_llm_client_for_connection",
+                side_effect=lambda _d, url: fake_clients[url],
+            ):
+                fed_res = client.query_cross_db(
+                    "Show customers with invoices and support tickets",
+                    target_connections=["crm", "billing", "support"],
+                )
+            assert fed_res.success is True
+            assert "customer_id" in fed_res.plan.join_keys
+            assert len(fed_res.rows) == 2
+            alice = next(r for r in fed_res.rows if r["customer_id"] == "1")
+            assert alice["crm_name"] == "Alice"
+            assert alice["billing_total"] == 150.0
+            assert alice["support_open_count"] == 3
+
+            out_csv = str(tmp_path / "fed_out.csv")
+            with patch("teshq.cli.query.TeshEngine") as MockEng:
+                from teshq.core.engine import TeshEngine
+
+                real_eng = TeshEngine(db_url=crm_url, provider="local")
+                MockEng.return_value = real_eng
+                with patch.object(
+                    real_eng,
+                    "_get_llm_client_for_connection",
+                    side_effect=lambda _d, url: fake_clients[url],
+                ):
+                    res = CliRunner().invoke(
+                        query_app,
+                        ["Customer overview", "-c", "crm", "-c", "billing", "-c", "support", "--save-csv", out_csv],
+                    )
+                    assert res.exit_code == 0
+                    assert os.path.exists(out_csv)
+
+                    res_prev = CliRunner().invoke(
+                        query_app,
+                        ["Customer overview", "--schema-preview", "-c", "crm,support"],
+                    )
+                    assert res_prev.exit_code == 0
+                    assert "Connection: crm" in res_prev.stdout
+                    assert "Connection: support" in res_prev.stdout
+        finally:
+            connection_manager.clear_all()
+
+    def test_health_and_bench_cli_multi_connection_support(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock, patch
+        from typer.testing import CliRunner
+        from teshq.cli.bench import app as bench_app
+        from teshq.cli.health import app as health_app
+        from teshq.core.connection import connection_manager
+
+        connection_manager.clear_all()
+        self._isolate_teshq_store(tmp_path, monkeypatch)
+
+        u1 = self._create_sqlite_db(
+            tmp_path / "hb1.sqlite",
+            "CREATE TABLE regions (region_id INTEGER PRIMARY KEY, region_name TEXT);",
+            ["INSERT INTO regions VALUES (1, 'East');"],
+        )
+        u2 = self._create_sqlite_db(
+            tmp_path / "hb2.sqlite",
+            "CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT);",
+            ["INSERT INTO products VALUES (1, 'SKU1');"],
+        )
+        q_yaml = tmp_path / "bench_q.yaml"
+        q_yaml.write_text(
+            "- id: 1\n  question: Show all regions.\n  reference_sql: SELECT region_id, region_name FROM regions;\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LLM_PROVIDER", "google")
+        monkeypatch.setenv("GEMINI_API_KEY", "AIza" + ("A" * 35))
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.0-flash-lite")
+
+        try:
+            connection_manager.add_connection("alpha", u1, is_default=True)
+            connection_manager.add_connection("beta", u2)
+
+            with patch("teshq.utils.health.check_api_connectivity") as mock_api:
+                from teshq.utils.health import HealthStatus
+                mock_api.return_value = (HealthStatus.HEALTHY, "OK", {})
+                res_health = CliRunner().invoke(health_app, ["--all-connections", "--json"])
+            assert res_health.exit_code == 0
+            payload = json.loads(res_health.stdout)
+            check_names = {c["name"] for c in payload["checks"]}
+            assert "database:alpha" in check_names
+            assert "database:beta" in check_names
+
+            fake_qres = MagicMock(sql="SELECT region_id, region_name FROM regions;", parameters={}, total_tokens=10)
+            with (
+                patch("teshq.core.benchmark.TeshEngine") as MockEng,
+                patch("teshq.cli.bench.get_settings") as mock_settings,
+            ):
+                mock_settings.return_value.database_url = ""
+                MockEng.return_value._db_url = u1
+                MockEng.return_value._provider = "local"
+                MockEng.return_value.query.return_value = fake_qres
+                res_bench = CliRunner().invoke(bench_app, ["run", "-c", "alpha", "-q", str(q_yaml)])
+            assert res_bench.exit_code == 0
+            assert "1/1 (100.0%)" in res_bench.stdout
+            assert MockEng.call_args.kwargs["connection_name"] == "alpha"
+        finally:
+            connection_manager.clear_all()

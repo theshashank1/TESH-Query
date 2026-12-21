@@ -9,7 +9,7 @@ select-stmt ::= select-clause (ws from-clause)? (ws where-clause)? (ws group-cla
 select-clause ::= "SELECT" ws-req ( "DISTINCT" ws-req )? ( top-clause )? select-list
 top-clause    ::= "TOP" ws-req ( integer | "(" ws-opt integer ws-opt ")" ) ws-req ( "PERCENT" ws-req )? ( "WITH" ws-req "TIES" ws-req )?
 select-list   ::= select-item (ws-opt "," ws-opt select-item)*
-select-item   ::= (expression (ws-req alias)? | "*" | identifier ".*")
+select-item   ::= expression (ws-req alias)?
 
 # FROM & JOIN Clauses
 from-clause   ::= "FROM" ws-req table-ref (ws-opt "," ws-opt table-ref | ws-req join-clause)*

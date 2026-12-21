@@ -119,11 +119,12 @@ def get_config_with_source() -> Tuple[Dict[str, Optional[str]], Dict[str, str]]:
 
 
 def save_config(data: Dict[str, Optional[str]]) -> bool:
-    """Save config entries — secrets to .env, others to config.yaml."""
+    """Save config entries — secrets to .env, others to config.yaml.
+
+    Passing ``None`` for a key deletes it from its backing store.
+    """
     ok = True
     for key, value in data.items():
-        if value is None:
-            continue
         if key in SECRET_KEYS:
             ok = save_secret(key, value) and ok
         else:
@@ -133,12 +134,12 @@ def save_config(data: Dict[str, Optional[str]]) -> bool:
 
 def get_database_url() -> Optional[str]:
     """Return the configured DATABASE_URL, or None if not set."""
-    return get_settings().database_url or None
+    return get_settings(reload=True).database_url or None
 
 
 def get_gemini_config() -> Tuple[Optional[str], str]:
     """Return (api_key, model_name) from current settings (Google Gemini)."""
-    s = get_settings()
+    s = get_settings(reload=True)
     return (s.gemini_api_key or None), s.gemini_model
 
 
@@ -158,7 +159,7 @@ def get_llm_config() -> Dict[str, Any]:
       - n_ctx         → Context window size (Local only)
       - n_threads     → Thread count (Local only)
     """
-    s = get_settings()
+    s = get_settings(reload=True)
     provider = s.effective_provider
     if provider == "local":
         return {
@@ -216,19 +217,19 @@ def get_storage_paths():
 
 def get_paths() -> Tuple[str, str]:
     """Return (output_path, file_store_path) from current settings."""
-    s = get_settings()
+    s = get_settings(reload=True)
     return str(s.output_path), str(s.file_store_path)
 
 
 def is_configured() -> bool:
     """Return True if DATABASE_URL and at least one LLM provider are set."""
-    return get_settings().is_configured
+    return get_settings(reload=True).is_configured
 
 
 def print_config_debug() -> None:
     """Print a human-readable debug summary of the current configuration."""
     config, sources = get_config_with_source()
-    s = get_settings()
+    s = get_settings(reload=True)
 
     print("🔍 Configuration Status")
     print("=" * 40)
@@ -259,4 +260,3 @@ if __name__ == "__main__":  # pragma: no cover
     print("Paths:", get_paths())
     print("Configured:", is_configured())
     print_config_debug()
-

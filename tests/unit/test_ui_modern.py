@@ -7,7 +7,7 @@ from decimal import Decimal
 from rich.panel import Panel
 from rich.text import Text
 
-from teshq.cli.chat import _get_env_summary
+from teshq.cli.ui.env import _get_env_summary
 from teshq.cli.ui.ai_context import render_ai_explanation, render_table_suggestion
 from teshq.cli.ui.banner import render_hero_banner, render_hud
 from teshq.cli.ui.blocks import (
@@ -55,6 +55,21 @@ class TestDesignSystem:
         assert Colors.DIM == Colors.TEXT_MUTED
         assert Colors.SURFACE == Colors.SURFACE_1
         assert Colors.BORDER == Colors.BORDER_DEFAULT
+
+    def test_utils_ui_colors_unified_with_theme(self):
+        """Verify utils/ui.py Colors mirrors the Slate & Ocean Teal theme palette."""
+        from teshq.utils.ui import Colors as LegacyColors
+
+        assert Colors.TEXT_PRIMARY == "default"
+        assert Colors.TEXT_SECONDARY == "default"
+        assert LegacyColors.PRIMARY == Colors.PRIMARY
+        assert LegacyColors.SUCCESS == Colors.SUCCESS
+        assert LegacyColors.WARNING == Colors.WARNING
+        assert LegacyColors.ERROR == Colors.ERROR
+        assert LegacyColors.INFO == Colors.INFO
+        assert LegacyColors.ACCENT == Colors.AI_ACCENT
+        assert LegacyColors.MUTED == Colors.TEXT_TERTIARY
+        assert LegacyColors.BORDER == Colors.BORDER_DEFAULT
 
     def test_icons_prompt_symbol(self):
         """Verify the minimal prompt symbol."""
@@ -120,10 +135,19 @@ class TestBanner:
 
     def test_env_summary(self):
         """Verify environment summary safely detects state without raising."""
+        from unittest.mock import patch
+
         db_status, db_type, llm_name, _table_count = _get_env_summary()
         assert isinstance(db_status, str)
         assert isinstance(db_type, str)
         assert isinstance(llm_name, str)
+
+        mock_url = "databricks://token:xxx@dbc-123.databricks.com?catalog=raw&schema=bronze"
+        with patch("teshq.config.loader.get_database_url", return_value=mock_url):
+            status2, db_type2, llm2, _ = _get_env_summary(provider_override="local")
+            assert status2 == "Connected"
+            assert db_type2 == "Databricks SQL"
+            assert "Local" in llm2
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -364,3 +388,110 @@ class TestAIContext:
             ["customers", "customer_orders", "customer_addresses"],
         )
         assert isinstance(hint, Text)
+
+
+class TestVisualCoherence:
+    """Tests for unified REPL & card visual coherence upgrades."""
+
+    def test_slash_commands_include_exit(self):
+        """Verify /exit is listed in palette slash commands."""
+        from teshq.cli.ui.palette import SLASH_COMMANDS
+
+        assert any(cmd == "/exit" for cmd, _ in SLASH_COMMANDS)
+
+    def test_command_block_uses_single_outer_panel_for_sql(self):
+        """Verify CommandBlock avoids nested SQL Panel inside the outer block frame."""
+        from io import StringIO
+        from rich.console import Console
+        from rich.syntax import Syntax
+
+        blk = CommandBlock("count users", block_number=1).set_sql("SELECT COUNT(*) FROM users", dialect="mysql")
+        panel = blk.render()
+        renderables = getattr(panel.renderable, "renderables", [])
+        assert not any(isinstance(item, Panel) for item in renderables)
+        assert any(isinstance(item, Syntax) for item in renderables)
+
+        buf = StringIO()
+        Console(file=buf, width=100, force_terminal=False).print(panel)
+        out = buf.getvalue()
+        assert "SQL" in out
+        assert "MYSQL" in out
+        assert "SELECT COUNT(*)" in out
+
+    def test_cards_tables_and_cli_views_escape_brackets(self):
+        """Bracketed user/DB text must never trigger Rich MarkupError."""
+        from io import StringIO
+        from rich.console import Console
+        from teshq.cli.analytics import _render_command_breakdown, _render_provider_breakdown
+        from teshq.cli.health import _render_health_checks_table
+        from teshq.cli.ui.cards import render_error_card, render_sql_card
+        from teshq.cli.ui.tables import render_results_table
+
+        buf = StringIO()
+        rec_console = Console(file=buf, width=110, force_terminal=False)
+        rec_console.print(render_sql_card("SELECT :p", dialect="sql[/bad]", parameters={"p": "[/bad]"}, title="SQL [/bad]"))
+        rec_console.print(render_results_table(["col[/bad]"], [["val[/bad]"]], title="Tbl [/bad]", summary="Sum [/bad]"))
+        rec_console.print(render_error_card(RuntimeError("boom [/bad]"), context="ctx [/bad]"))
+        _render_health_checks_table([{"name": "db[/bad]", "status": "ok", "duration_ms": 1, "message": "err [/bad]"}])
+        _render_provider_breakdown({"prov[/bad]": 1})
+        _render_command_breakdown({"cmd[/bad]": 2})
+
+        rendered = buf.getvalue()
+        assert "col[/bad]" in rendered
+        assert "ctx [/bad] Error" in rendered
+
+    def test_analytics_summary_handles_none_numeric_fields(self):
+        """Null token or latency fields in usage_metrics.jsonl must not crash summary."""
+        from unittest.mock import patch
+        from teshq.telemetry import analytics
+
+        events = [
+            {
+                "event_type": "query",
+                "tokens": None,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_ms": None,
+                "exec_ms": 25,
+                "model": None,
+                "provider": None,
+                "success": True,
+            }
+        ]
+        with patch("teshq.telemetry.analytics.load_events", return_value=events):
+            summary = analytics.get_summary()
+        assert summary["total_queries"] == 1
+        assert summary["total_tokens"] == 0
+        assert summary["avg_latency_ms"] == 25.0
+
+    def test_ui_theme_banner_blocks_palette_and_ai_context_fixes(self, monkeypatch):
+        """Verify status_dot('info'), progress clamping, markup rendering, and bracket escaping."""
+        from io import StringIO
+        from rich.console import Console
+        from teshq.cli.ui.ai_context import render_ai_explanation, render_table_suggestion
+        from teshq.cli.ui.banner import print_cognitive_step
+        from teshq.cli.ui.blocks import CommandBlock
+        from teshq.cli.ui.palette import render_command_list
+        from teshq.cli.ui.theme import Colors, badge, dim_label, progress_bar, status_dot
+
+        assert Colors.INFO in status_dot("info")
+        assert Colors.ERROR not in status_dot("info")
+        assert progress_bar(1.8, width=10).count("━") == 10
+        assert progress_bar(-0.5, width=10).count("━") == 10
+
+        buf = StringIO()
+        rec_console = Console(file=buf, width=100, force_terminal=False)
+        monkeypatch.setattr("teshq.cli.ui.banner.console", rec_console)
+
+        print_cognitive_step(2, 4, "Planning", "ranking tables")
+        rec_console.print(render_table_suggestion("cust", ["customers"]))
+        rec_console.print(render_ai_explanation("Join tables", title="Note [/bad]"))
+        rec_console.print(CommandBlock("q").set_sql("SELECT :p", parameters={"p": "[/bad]"}).render())
+        rec_console.print(render_command_list(extra_items=[("/x[/bad]", "desc[/bad]")]))
+        rec_console.print(badge("tag[/bad]"))
+        rec_console.print(dim_label("k[/bad]", "v[/bad]"))
+
+        rendered = buf.getvalue()
+        assert "[#" not in rendered
+        assert "Did you mean?  customers" in rendered
+        assert "Note [/bad]" in rendered

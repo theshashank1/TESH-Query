@@ -8,6 +8,7 @@ cancellation tokens to enable high-responsiveness and real-time execution tracki
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -48,8 +49,9 @@ class QueryEvent:
 
     def to_sse(self) -> str:
         """Format the event as a Server-Sent Events (SSE) string."""
+        event_name = self.event_type.value if isinstance(self.event_type, EventType) else str(self.event_type)
         payload = json.dumps(self.to_dict(), default=str)
-        return f"event: {self.event_type.value}\ndata: {payload}\n\n"
+        return f"event: {event_name}\ndata: {payload}\n\n"
 
 
 class QueryCancelledError(Exception):
@@ -70,25 +72,30 @@ class CancellationToken:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._cancelled: bool = False
         self._cancel_reason: Optional[str] = None
 
     def cancel(self, reason: Optional[str] = None) -> None:
         """Signal cancellation."""
-        self._cancelled = True
-        self._cancel_reason = reason or "Query cancelled by user or application"
+        with self._lock:
+            self._cancel_reason = reason or "Query cancelled by user or application"
+            self._cancelled = True
 
     @property
     def is_cancelled(self) -> bool:
         """Check if cancellation has been requested."""
-        return self._cancelled
+        with self._lock:
+            return self._cancelled
 
     @property
     def reason(self) -> Optional[str]:
         """Get the cancellation reason."""
-        return self._cancel_reason
+        with self._lock:
+            return self._cancel_reason
 
     def check_cancelled(self) -> None:
         """Raise QueryCancelledError if cancellation has been signaled."""
-        if self._cancelled:
-            raise QueryCancelledError(self._cancel_reason or "Query cancelled")
+        with self._lock:
+            if self._cancelled:
+                raise QueryCancelledError(self._cancel_reason or "Query cancelled")

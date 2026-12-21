@@ -17,8 +17,8 @@ from rich.text import Text
 from teshq.cli.ui.theme import (
     Colors,
     Icons,
+    OPENCODE_LEFT_BOX,
     Spacing,
-    ROUNDED_BOX,
     console,
     err_console,
     latency_color,
@@ -50,7 +50,10 @@ def render_sql_card(
         line_numbers=clean_sql.count("\n") > 4,
         word_wrap=True,
         padding=(0, 1),
+        background_color=Colors.BG_BASE,
     )
+
+    from rich.markup import escape as _escape_markup
 
     dialect_label = dialect.upper()
 
@@ -58,8 +61,8 @@ def render_sql_card(
     subtitle = None
     if parameters:
         param_strs = [
-            f"[{Colors.TEXT_MUTED}]{k}[/{Colors.TEXT_MUTED}]="
-            f"[{Colors.PRIMARY_HOVER}]{repr(v)}[/{Colors.PRIMARY_HOVER}]"
+            f"[{Colors.TEXT_MUTED}]{_escape_markup(str(k))}[/{Colors.TEXT_MUTED}]="
+            f"[{Colors.PRIMARY_HOVER}]{_escape_markup(repr(v))}[/{Colors.PRIMARY_HOVER}]"
             for k, v in parameters.items()
         ]
         subtitle = (
@@ -69,16 +72,17 @@ def render_sql_card(
 
     return Panel(
         syntax,
-        title=f"[{Colors.TEXT_TERTIARY}]{title}[/{Colors.TEXT_TERTIARY}]",
+        title=f"[bold {Colors.AI_ACCENT}]{_escape_markup(str(title))}[/bold {Colors.AI_ACCENT}]",
         title_align="left",
         subtitle=(
-            f"[{Colors.TEXT_MUTED}]{dialect_label}[/{Colors.TEXT_MUTED}]"
+            f"[{Colors.TEXT_MUTED}]{_escape_markup(dialect_label)}[/{Colors.TEXT_MUTED}]"
             if not subtitle
-            else f"{subtitle}  [{Colors.TEXT_MUTED}]{dialect_label}[/{Colors.TEXT_MUTED}]"
+            else f"{subtitle}  [{Colors.TEXT_MUTED}]{_escape_markup(dialect_label)}[/{Colors.TEXT_MUTED}]"
         ),
         subtitle_align="right",
-        border_style=Colors.BORDER_SUBTLE,
-        box=ROUNDED_BOX,
+        border_style=Colors.AI_ACCENT,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     )
 
@@ -183,6 +187,80 @@ def print_metrics(
 #  ERROR CARD — Diagnostic Instrument
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _diagnose_error(
+    exc: Exception,
+    raw_msg: str,
+    context: str,
+    suggest_action: Optional[str],
+) -> tuple[str, List[str]]:
+    """Map an exception and message signature to a concise headline and recovery steps."""
+    import re
+
+    msg_lower = raw_msg.lower()
+
+    if "no module named" in msg_lower or isinstance(exc, (ImportError, ModuleNotFoundError)):
+        match = (
+            re.search(r"no module named ['\"]?([a-zA-Z0-9_\.-]+)['\"]?", msg_lower)
+            or re.search(r"requires ['\"]?([a-zA-Z0-9_\.-]+)['\"]?", msg_lower)
+        )
+        pkg = match.group(1) if match else "openpyxl"
+        return "Missing Dependency", [
+            f"Install the missing package: pip install {pkg}",
+            "Reinstall project dependencies: pip install -e .",
+        ]
+
+    diagnosis_rules = (
+        (
+            ("read-only", "readonly", "not authorized", "mutation keyword"),
+            "Read-Only Protection Blocked Mutation",
+            [
+                "All connections run in strict engine-level read-only mode to protect data",
+                "Ask a read-only SELECT / WITH question instead",
+                "Export query outputs safely using --save-csv or /export",
+            ],
+        ),
+        (
+            ("connection", "refused", "password"),
+            "Database Connection Failed",
+            [
+                "Check if your database server is running",
+                "Verify credentials: teshq config --db",
+                "Test connectivity: teshq health",
+            ],
+        ),
+        (
+            ("api key", "gemini", "unauthorized"),
+            "AI Provider Authentication Issue",
+            [
+                "Verify your API key: teshq config --gemini",
+                "Ensure your account has quota available",
+                "Test API: teshq health",
+            ],
+        ),
+        (
+            ("schema", "no such table", "relation"),
+            "Database Schema Mismatch",
+            [
+                "Refresh schema cache: teshq db introspect",
+                "Inspect tables: teshq db explore",
+            ],
+        ),
+    )
+
+    for keywords, headline, steps in diagnosis_rules:
+        if any(kw in msg_lower for kw in keywords):
+            return headline, steps
+
+    if suggest_action:
+        return f"Could not complete {context.lower()}", [suggest_action]
+
+    return f"Could not complete {context.lower()}", [
+        "Check the query phrasing and try again",
+        "Verify system health: teshq health",
+        "Use --verbose for detailed logs",
+    ]
+
+
 def render_error_card(
     exc: Exception,
     context: str = "Operation",
@@ -192,95 +270,44 @@ def render_error_card(
     """
     Build a structured diagnostic error panel.
 
-    Structure: What happened → Why → How to fix (numbered steps)
-    Professional and direct — no "empathetic" language.
+    Structure: What happened -> Why -> How to fix (numbered steps).
     """
     from teshq.core.connection import mask_database_url
 
     exc_type = type(exc).__name__
     raw_msg = mask_database_url(str(exc).strip()) or "An unexpected issue occurred."
-
-    # ── Contextual diagnosis based on error signature ─────────────────
-    headline = f"Could not complete {context.lower()}"
-    suggestions: List[str] = []
-
-    msg_lower = raw_msg.lower()
-    if "connection" in msg_lower or "refused" in msg_lower or "password" in msg_lower:
-        headline = "Database Connection Failed"
-        suggestions = [
-            "Check if your database server is running",
-            "Verify credentials: teshq config --db",
-            "Test connectivity: teshq health",
-        ]
-    elif "api key" in msg_lower or "gemini" in msg_lower or "unauthorized" in msg_lower:
-        headline = "AI Provider Authentication Issue"
-        suggestions = [
-            "Verify your API key: teshq config --gemini",
-            "Ensure your account has quota available",
-            "Test API: teshq health",
-        ]
-    elif "schema" in msg_lower or "no such table" in msg_lower or "relation" in msg_lower:
-        headline = "Database Schema Mismatch"
-        suggestions = [
-            "Refresh schema cache: teshq db introspect",
-            "Inspect tables: teshq db explore",
-        ]
-    elif "no module named" in msg_lower or isinstance(exc, (ImportError, ModuleNotFoundError)):
-        headline = "Missing Dependency"
-        import re
-        match = re.search(r"no module named ['\"]?([a-zA-Z0-9_\.-]+)['\"]?", msg_lower)
-        if not match:
-            match = re.search(r"requires ['\"]?([a-zA-Z0-9_\.-]+)['\"]?", msg_lower)
-        pkg = match.group(1) if match else "openpyxl"
-        suggestions = [
-            f"Install the missing package: pip install {pkg}",
-            "Reinstall project dependencies: pip install -e .",
-        ]
-    elif suggest_action:
-        suggestions = [suggest_action]
-    else:
-        suggestions = [
-            "Check the query phrasing and try again",
-            "Verify system health: teshq health",
-            "Use --verbose for detailed logs",
-        ]
+    headline, suggestions = _diagnose_error(exc, raw_msg, context, suggest_action)
 
     content = Text()
-
-    # ── Headline ──────────────────────────────────────────────────────
     content.append(f"  {Icons.cross()} ", style=f"bold {Colors.ERROR}")
     content.append(f"{headline}\n\n", style=f"bold {Colors.TEXT_PRIMARY}")
 
-    # ── What happened ─────────────────────────────────────────────────
     short_msg = "\n".join(raw_msg.split("\n")[:3])
-    content.append(f"  {short_msg}\n\n", style=f"{Colors.TEXT_TERTIARY}")
+    content.append(f"  {short_msg}\n\n", style=Colors.TEXT_TERTIARY)
 
-    # ── How to fix (numbered steps) ───────────────────────────────────
     if suggestions:
         content.append("  Try:\n", style=f"bold {Colors.TEXT_SECONDARY}")
         for i, step in enumerate(suggestions, 1):
-            content.append(f"    {i}. ", style=f"{Colors.TEXT_MUTED}")
-            content.append(f"{step}\n", style=f"{Colors.TEXT_SECONDARY}")
+            content.append(f"    {i}. ", style=Colors.TEXT_MUTED)
+            content.append(f"{step}\n", style=Colors.TEXT_SECONDARY)
 
-    # ── Error type footer ─────────────────────────────────────────────
     content.append(f"\n  {exc_type}", style=f"dim {Colors.TEXT_GHOST}")
-    content.append(
-        " · Use --verbose for full trace",
-        style=f"dim {Colors.TEXT_GHOST}",
-    )
+    content.append(" · Use --verbose for full trace", style=f"dim {Colors.TEXT_GHOST}")
 
-    # ── Optional traceback ────────────────────────────────────────────
     if show_traceback:
         tb = mask_database_url(traceback.format_exc())
         if tb and "NoneType: None" not in tb:
             content.append(f"\n\n  Traceback:\n{tb}", style=f"dim {Colors.TEXT_MUTED}")
 
+    from rich.markup import escape as _escape_markup
+
     return Panel(
         content,
-        title=f"[bold {Colors.ERROR}]{context} Error[/bold {Colors.ERROR}]",
+        title=f"[bold {Colors.ERROR}]{_escape_markup(str(context))} Error[/bold {Colors.ERROR}]",
         title_align="left",
         border_style=Colors.ERROR,
-        box=ROUNDED_BOX,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     )
 
@@ -316,7 +343,8 @@ def print_success_card(
 
     console.print(Panel(
         content,
-        border_style=Colors.SUCCESS_DIM,
-        box=ROUNDED_BOX,
+        border_style=Colors.SUCCESS,
+        box=OPENCODE_LEFT_BOX,
+        style=f"on {Colors.BG_BASE}",
         padding=Spacing.COMPACT,
     ))

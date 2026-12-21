@@ -7,15 +7,17 @@ and run smoke tests against local GGUF weights.
 
 import json
 import os
+from typing import Any
 
 import typer
+from rich.markup import escape as _rich_escape
 from rich.panel import Panel
 
 from teshq.cli.ui import error, handle_error, print_header, status, tip
 from teshq.cli.ui.theme import ROUNDED_BOX, Colors, Icons, console
 from teshq.config.loader import get_settings
 from teshq.core.hardware import detect_hardware
-from teshq.core.inference import InferenceConfig, InferenceRuntime
+from teshq.core.inference import InferenceConfig, InferenceRuntime, is_llama_cpp_installed
 from teshq.core.model_manager import ModelManager
 
 app = typer.Typer(
@@ -35,6 +37,103 @@ def local_default(ctx: typer.Context):
         local_status(as_json=False)
 
 
+def _is_llama_cpp_installed() -> bool:
+    """Return True when the optional llama-cpp-python runtime can be imported."""
+    return is_llama_cpp_installed()
+
+
+def _list_installed_local_models() -> list:
+    """Safely enumerate local GGUF models without failing status inspection on I/O errors."""
+    try:
+        return ModelManager().get_installed_models()
+    except OSError:
+        return []
+
+
+def _build_local_backend_badges(
+    llama_installed: bool,
+    model_path: str,
+    model_exists: bool,
+    model_size_gb: float,
+    installed_models: list,
+) -> tuple:
+    """Format Rich markup badges for llama-cpp engine and configured local GGUF model."""
+    backend_badge = (
+        f"[bold {Colors.SUCCESS}]{Icons.check()} Installed & Available[/bold {Colors.SUCCESS}]"
+        if llama_installed
+        else f"[bold {Colors.WARNING}]{Icons.warn()} Not Installed (run: pip install teshq\\[local])[/bold {Colors.WARNING}]"
+    )
+    if model_exists:
+        model_badge = (
+            f"[bold {Colors.SUCCESS}]{Icons.check()} {_rich_escape(os.path.basename(model_path))}[/bold {Colors.SUCCESS}] "
+            f"[dim]({model_size_gb:.2f} GB)[/dim]"
+        )
+    elif model_path:
+        model_badge = f"[bold {Colors.ERROR}]{Icons.cross()} File Missing: {_rich_escape(model_path)}[/bold {Colors.ERROR}]"
+    elif installed_models:
+        first_m = installed_models[0]
+        model_badge = (
+            f"[bold {Colors.WARNING}]Unconfigured[/bold {Colors.WARNING}] "
+            f"[dim](Found downloaded: {_rich_escape(first_m['filename'])})[/dim]"
+        )
+    else:
+        model_badge = f"[{Colors.TEXT_MUTED}]No local model installed or configured[/{Colors.TEXT_MUTED}]"
+    return backend_badge, model_badge
+
+
+def _render_local_status_hud(
+    llama_installed: bool,
+    model_exists: bool,
+    installed_models: list,
+    hw: Any,
+    backend_badge: str,
+    model_badge: str,
+) -> None:
+    """Render the rich Local Inference Engine HUD panel and next-step tips."""
+    print_header("Local LLM Backend Status", level=2)
+    gpu_desc = (
+        f"{hw.gpu_name} ({hw.gpu_vram_mb} MB VRAM, {hw.gpu_backend.upper()})"
+        if hw.gpu_name
+        else "CPU Only (No dedicated GPU detected)"
+    )
+    ram_line = (
+        f"  • Memory:          [bold {Colors.TEXT_PRIMARY}]{hw.ram_total_gb:.1f} GB Total[/bold {Colors.TEXT_PRIMARY}] "
+        f"[dim]({hw.ram_available_gb:.1f} GB available)[/dim]"
+    )
+    status_text = (
+        f"[{Colors.TEXT_TERTIARY}]Engine (llama-cpp):[/{Colors.TEXT_TERTIARY}] {backend_badge}\n"
+        f"[{Colors.TEXT_TERTIARY}]Active Local Model:[/{Colors.TEXT_TERTIARY}] {model_badge}\n\n"
+        f"[{Colors.TEXT_TERTIARY}]Host Hardware:[/{Colors.TEXT_TERTIARY}]\n"
+        f"  • CPU:             [bold {Colors.TEXT_PRIMARY}]{hw.cpu_cores} Cores[/bold {Colors.TEXT_PRIMARY}]\n"
+        f"{ram_line}\n"
+        f"  • Acceleration:    [bold {Colors.AI_ACCENT}]{gpu_desc}[/bold {Colors.AI_ACCENT}]\n\n"
+        f"[{Colors.TEXT_TERTIARY}]Hardware Recommendations:[/{Colors.TEXT_TERTIARY}]\n"
+        f"  • Recommended Model: [bold {Colors.PRIMARY}]Sub-4B parameters (e.g. Qwen 1.5B/3B)[/bold {Colors.PRIMARY}]\n"
+        f"  • Quantization:      [bold {Colors.TEXT_SECONDARY}]{hw.recommended_quant}[/bold {Colors.TEXT_SECONDARY}]\n"
+        f"  • Context Budget:    [bold {Colors.TEXT_SECONDARY}]"
+        f"{hw.recommended_n_ctx} tokens[/bold {Colors.TEXT_SECONDARY}]\n"
+        f"  • GPU Layer Offload: [bold {Colors.TEXT_SECONDARY}]"
+        f"{hw.recommended_n_gpu_layers} layers[/bold {Colors.TEXT_SECONDARY}]"
+    )
+    console.print(
+        Panel(
+            status_text,
+            title=f"[bold {Colors.PRIMARY}]{Icons.brain()} Local Inference Engine HUD[/bold {Colors.PRIMARY}]",
+            box=ROUNDED_BOX,
+            border_style=Colors.BORDER_DEFAULT,
+            expand=False,
+        )
+    )
+    if not llama_installed:
+        tip("To enable local GGUF models on this system:")
+        console.print(f"  [bold {Colors.PRIMARY}]pip install teshq\\[local][/bold {Colors.PRIMARY}]\n")
+    elif not model_exists and installed_models:
+        first_m = installed_models[0]
+        tip(f"To configure your downloaded {first_m['filename']} model:")
+        cfg_cmd = f'teshq config --llm-provider local --local-model-path "{first_m["path"]}"'
+        console.print(f"  [bold {Colors.PRIMARY}]{cfg_cmd}[/bold {Colors.PRIMARY}]\n")
+
+
 @app.command(name="status")
 def local_status(
     as_json: bool = typer.Option(
@@ -48,22 +147,12 @@ def local_status(
     Check the status of the local backend, including hardware support and installed models.
     """
     try:
-        # 1. Check if llama-cpp-python is installed
-        try:
-            import llama_cpp  # noqa: F401
-            llama_installed = True
-
-        except ImportError:
-            llama_installed = False
-
+        llama_installed = _is_llama_cpp_installed()
         hw = detect_hardware()
-        s = get_settings()
-
-        model_path = s.local_model_path or ""
-        model_exists = os.path.exists(model_path) if model_path else False
+        model_path = get_settings().local_model_path or ""
+        model_exists = os.path.isfile(model_path) if model_path else False
         model_size_gb = (os.path.getsize(model_path) / (1024 ** 3)) if model_exists else 0.0
-
-        installed_models = ModelManager().get_installed_models()
+        installed_models = _list_installed_local_models()
 
         if as_json:
             result = {
@@ -89,88 +178,20 @@ def local_status(
             print(json.dumps(result, indent=2))
             raise typer.Exit(0)
 
-        print_header("Local LLM Backend Status", level=2)
-
-        # Backend Engine Status
-        if llama_installed:
-            backend_badge = f"[bold {Colors.SUCCESS}]{Icons.check()} Installed & Available[/bold {Colors.SUCCESS}]"
-        else:
-            backend_badge = (
-                f"[bold {Colors.WARNING}]{Icons.warn()} Not Installed "
-                f"(run: pip install teshq\\[local])[/bold {Colors.WARNING}]"
-            )
-
-        # Model Status
-        if model_exists:
-            model_badge = (
-                f"[bold {Colors.SUCCESS}]{Icons.check()} {os.path.basename(model_path)}[/bold {Colors.SUCCESS}] "
-                f"[dim]({model_size_gb:.2f} GB)[/dim]"
-            )
-        elif model_path:
-            model_badge = f"[bold {Colors.ERROR}]{Icons.cross()} File Missing: {model_path}[/bold {Colors.ERROR}]"
-        elif installed_models:
-            first_m = installed_models[0]
-            model_badge = (
-                f"[bold {Colors.WARNING}]Unconfigured[/bold {Colors.WARNING}] "
-                f"[dim](Found downloaded: {first_m['filename']})[/dim]"
-            )
-        else:
-            model_badge = f"[{Colors.TEXT_MUTED}]No local model installed or configured[/{Colors.TEXT_MUTED}]"
-
-        gpu_desc = (
-            f"{hw.gpu_name} ({hw.gpu_vram_mb} MB VRAM, {hw.gpu_backend.upper()})"
-            if hw.gpu_name
-            else "CPU Only (No dedicated GPU detected)"
+        backend_badge, model_badge = _build_local_backend_badges(
+            llama_installed, model_path, model_exists, model_size_gb, installed_models
         )
-
-        ram_line = (
-            f"  • Memory:          [bold {Colors.TEXT_PRIMARY}]{hw.ram_total_gb:.1f} GB Total[/bold {Colors.TEXT_PRIMARY}] "
-            f"[dim]({hw.ram_available_gb:.1f} GB available)[/dim]"
-        )
-
-        status_text = f"""[{Colors.TEXT_TERTIARY}]Engine (llama-cpp):[/{Colors.TEXT_TERTIARY}] {backend_badge}
-[{Colors.TEXT_TERTIARY}]Active Local Model:[/{Colors.TEXT_TERTIARY}] {model_badge}
-
-[{Colors.TEXT_TERTIARY}]Host Hardware:[/{Colors.TEXT_TERTIARY}]
-  • CPU:             [bold {Colors.TEXT_PRIMARY}]{hw.cpu_cores} Cores[/bold {Colors.TEXT_PRIMARY}]
-{ram_line}
-  • Acceleration:    [bold {Colors.AI_ACCENT}]{gpu_desc}[/bold {Colors.AI_ACCENT}]
-
-[{Colors.TEXT_TERTIARY}]Hardware Recommendations:[/{Colors.TEXT_TERTIARY}]
-  • Recommended Model: [bold {Colors.PRIMARY}]Sub-4B parameters (e.g. Qwen 1.5B/3B)[/bold {Colors.PRIMARY}]
-  • Quantization:      [bold {Colors.TEXT_SECONDARY}]{hw.recommended_quant}[/bold {Colors.TEXT_SECONDARY}]
-  • Context Budget:    [bold {Colors.TEXT_SECONDARY}]{hw.recommended_n_ctx} tokens[/bold {Colors.TEXT_SECONDARY}]
-  • GPU Layer Offload: [bold {Colors.TEXT_SECONDARY}]{hw.recommended_n_gpu_layers} layers[/bold {Colors.TEXT_SECONDARY}]"""
-
-        console.print(
-            Panel(
-                status_text,
-                title=f"[bold {Colors.PRIMARY}]{Icons.brain()} Local Inference Engine HUD[/bold {Colors.PRIMARY}]",
-                box=ROUNDED_BOX,
-                border_style=Colors.BORDER_DEFAULT,
-                expand=False,
-            )
-        )
-
-        if not llama_installed:
-            tip("To enable local GGUF models on this system:")
-            console.print(f"  [bold {Colors.PRIMARY}]pip install teshq\\[local][/bold {Colors.PRIMARY}]\n")
-        elif not model_exists and installed_models:
-            first_m = installed_models[0]
-            tip(f"To configure your downloaded {first_m['filename']} model:")
-            cfg_cmd = (
-                f"teshq config --llm-provider local "
-                f"--local-model-path \"{first_m['path']}\""
-            )
-            console.print(f"  [bold {Colors.PRIMARY}]{cfg_cmd}[/bold {Colors.PRIMARY}]\n")
-
+        _render_local_status_hud(llama_installed, model_exists, installed_models, hw, backend_badge, model_badge)
     except typer.Exit:
         raise
     except KeyboardInterrupt:
         console.print(f"\n[{Colors.TEXT_MUTED}]Operation cancelled.[/{Colors.TEXT_MUTED}]")
         raise typer.Exit(0)
-    except Exception as e:
-        handle_error(e, "Local Backend Status", suggest_action="Check hardware dependencies with 'teshq health'")
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+            raise typer.Exit(1)
+        handle_error(exc, "Local Backend Status", suggest_action="Check hardware dependencies with 'teshq health'")
         raise typer.Exit(1)
 
 
@@ -196,15 +217,12 @@ def local_test(
     """
     print_header("Local Backend Smoke Test", level=2)
 
-    try:
-        import llama_cpp  # noqa: F401
-    except ImportError:
-
+    if not _is_llama_cpp_installed():
         error("llama-cpp-python is not installed. Run: pip install teshq\\[local]")
         raise typer.Exit(1)
 
     s = get_settings()
-    model_path = s.local_model_path if s.local_model_path else ""
+    model_path = s.local_model_path or ""
 
     runtime = InferenceRuntime()
     config = InferenceConfig(
@@ -226,8 +244,10 @@ def local_test(
                 temperature=0.0,
             )
 
-        console.print(f"\n[bold {Colors.TEXT_PRIMARY}]Prompt:[/bold {Colors.TEXT_PRIMARY}] {prompt}")
-        console.print(f"[bold {Colors.SUCCESS}]Generated Output:[/bold {Colors.SUCCESS}] {result.text}\n")
+        console.print(f"\n[bold {Colors.TEXT_PRIMARY}]Prompt:[/bold {Colors.TEXT_PRIMARY}] {_rich_escape(prompt)}")
+        console.print(
+            f"[bold {Colors.SUCCESS}]Generated Output:[/bold {Colors.SUCCESS}] {_rich_escape(result.text)}\n"
+        )
 
         latency_str = f"{result.latency_ms:.2f} ms"
         tok_per_sec = (result.completion_tokens / result.latency_ms) * 1000 if result.latency_ms > 0 else 0.0

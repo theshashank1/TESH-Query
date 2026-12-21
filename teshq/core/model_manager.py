@@ -38,9 +38,10 @@ REGISTRY = {
     }
 }
 
+
 class ModelManager:
     """Manages local GGUF files in ~/.teshq/models/"""
-    
+
     def __init__(self, models_dir: Path = MODELS_DIR):
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(parents=True, exist_ok=True)
@@ -50,12 +51,12 @@ class ModelManager:
         installed = []
         if not self.models_dir.exists():
             return installed
-            
+
         for file in os.listdir(self.models_dir):
             if file.endswith(".gguf"):
                 path = self.models_dir / file
                 size_gb = path.stat().st_size / (1024 ** 3)
-                
+
                 # Check if it matches a registry model
                 registry_name = "custom"
                 desc = "User-supplied custom GGUF model"
@@ -64,7 +65,7 @@ class ModelManager:
                         registry_name = name
                         desc = info["description"]
                         break
-                        
+
                 installed.append({
                     "name": registry_name,
                     "filename": file,
@@ -80,14 +81,14 @@ class ModelManager:
         Returns (is_compatible, warning_message).
         """
         hw = detect_hardware()
-        
+
         if model_name not in REGISTRY:
             # For custom models, make a general guess based on file size if known
             return True, ""
-            
+
         model_info = REGISTRY[model_name]
         req_ram = model_info["required_ram_gb"]
-        
+
         if hw.ram_total_gb < req_ram:
             msg = (
                 f"⚠️ WARNING: This model ('{model_name}') requires at least {req_ram}GB of system RAM.\n"
@@ -96,70 +97,74 @@ class ModelManager:
                 f"TESHQ is not liable for system crashes or data loss resulting from resource exhaustion."
             )
             return False, msg
-            
+
         return True, ""
 
-    def download_model(self, name_or_repo: str, filename: Optional[str] = None, progress_callback = None) -> str:
+    def _validate_model_destination(self, filename: str) -> Path:
+        """Validate ``filename`` as a safe path inside ``self.models_dir``."""
+        if "/" in filename or "\\" in filename or os.path.isabs(filename):
+            raise ValueError(f"Invalid filename: {filename}")
+        dest_path = (self.models_dir / filename).resolve()
+        if dest_path.parent != self.models_dir.resolve():
+            raise ValueError(f"Invalid model destination: {dest_path}")
+        return dest_path
+
+    @staticmethod
+    def _resolve_model_source(name_or_repo: str, filename: Optional[str]) -> Tuple[str, str]:
+        """Resolve ``(repo, filename)`` from the model registry or explicit custom parameters."""
+        if name_or_repo in REGISTRY:
+            info = REGISTRY[name_or_repo]
+            return info["repo"], info["file"]
+        if not filename:
+            raise ValueError("Filename must be specified for custom Hugging Face downloads.")
+        return name_or_repo, filename
+
+    @staticmethod
+    def _stream_model_file(url: str, tmp_path: Path, progress_callback=None) -> None:
+        """Stream a model archive from ``url`` into ``tmp_path`` with optional progress hook."""
+        response = requests.get(url, stream=True, timeout=(15, 120))
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch model from HF. HTTP Status: {response.status_code}. "
+                "Verify the repository and filename are correct."
+            )
+        total_size = int(response.headers.get("content-length", 0))
+        downloaded = 0
+        with open(tmp_path, "wb") as fh:
+            for data in response.iter_content(1024 * 1024):
+                fh.write(data)
+                downloaded += len(data)
+                if progress_callback:
+                    progress_callback(downloaded, total_size)
+
+    def download_model(self, name_or_repo: str, filename: Optional[str] = None, progress_callback=None) -> str:
         """
         Download a GGUF model from Hugging Face.
         Returns the absolute local path to the downloaded model.
         """
-        # Resolve registry name
-        if name_or_repo in REGISTRY:
-            model_info = REGISTRY[name_or_repo]
-            repo = model_info["repo"]
-            file = model_info["file"]
-        else:
-            # Custom download
-            if not filename:
-                raise ValueError("Filename must be specified for custom Hugging Face downloads.")
-            repo = name_or_repo
-            file = filename
-
-        if "/" in file or "\\" in file or os.path.isabs(file):
-            raise ValueError(f"Invalid filename: {file}")
-            
-        dest_path = (self.models_dir / file).resolve()
-        if dest_path.parent != self.models_dir.resolve():
-            raise ValueError(f"Invalid model destination: {dest_path}")
-
+        repo, file = self._resolve_model_source(name_or_repo, filename)
+        dest_path = self._validate_model_destination(file)
         url = f"https://huggingface.co/{repo}/resolve/main/{file}"
-
         logger.info(f"Downloading from {url} to {dest_path}...")
-        
+
+        tmp_path = dest_path.with_name(f".{dest_path.name}.part")
         try:
-            response = requests.get(url, stream=True)
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"Failed to fetch model from HF. HTTP Status: {response.status_code}. "
-                    "Verify the repository and filename are correct."
-                )
-                
-            total_size = int(response.headers.get('content-length', 0))
-            block_size = 1024 * 1024  # 1MB
-            
-            downloaded = 0
-            with open(dest_path, "wb") as f:
-                for data in response.iter_content(block_size):
-                    f.write(data)
-                    downloaded += len(data)
-                    if progress_callback:
-                        progress_callback(downloaded, total_size)
-        except requests.RequestException as e:
-            if dest_path.exists():
-                dest_path.unlink()
-            raise RuntimeError(f"Network error while downloading model: {e}") from e
-                    
+            self._stream_model_file(url, tmp_path, progress_callback=progress_callback)
+            os.replace(tmp_path, dest_path)
+        except Exception as exc:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            if isinstance(exc, requests.RequestException):
+                raise RuntimeError(f"Network error while downloading model: {exc}") from exc
+            raise
         return str(dest_path)
 
     def delete_model(self, filename: str) -> bool:
         """Delete a local GGUF model file."""
-        if "/" in filename or "\\" in filename or os.path.isabs(filename):
-            raise ValueError(f"Invalid filename: {filename}")
-            
-        target_path = (self.models_dir / filename).resolve()
-        if target_path.parent != self.models_dir.resolve():
-            raise ValueError(f"Invalid model destination: {target_path}")
+        target_path = self._validate_model_destination(filename)
         if target_path.exists() and target_path.suffix == ".gguf":
             target_path.unlink()
             logger.success(f"Deleted local GGUF model: {filename}")

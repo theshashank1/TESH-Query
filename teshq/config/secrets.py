@@ -8,39 +8,38 @@ The file is created with 0o600 permissions (owner read/write only).
 """
 
 import os
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Optional
 
 from teshq.config.paths import SECRETS_FILE, ensure_teshq_dir
 
 # Keys considered sensitive — stored only in the secrets file
-SECRET_KEYS = {"DATABASE_URL", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY"}
+SECRET_KEYS = {"DATABASE_URL", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT"}
 
 
 def _read_env_file(path: Path) -> Dict[str, str]:
     """
     Parse a file of KEY=VALUE lines into a dictionary.
 
-    Blank lines and comments are ignored. Keys and values are stripped of whitespace.
-
-    Parameters:
-        path (Path): Path to the KEY=VALUE file to read.
-
-    Returns:
-        Dict[str, str]: Mapping of keys to their corresponding values from the file.
+    Blank lines and comments are ignored. Keys and values are stripped of whitespace
+    and matching single/double quotes.
     """
     result: Dict[str, str] = {}
     if not path.exists():
         return result
     try:
-        with open(path, "r") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
                 if "=" in line:
                     key, _, value = line.partition("=")
-                    result[key.strip()] = value.rstrip("\r\n")
+                    v = value.strip()
+                    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                        v = v[1:-1]
+                    result[key.strip()] = v
     except OSError:
         pass
     return result
@@ -63,16 +62,24 @@ def _write_env_file(path: Path, data: Dict[str, str]) -> None:
     """
     Write key/value pairs to a file in KEY=VALUE format atomically with 0o600 permissions.
     """
+    import tempfile
+
     ensure_teshq_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
     content = "".join(f"{k}={v}\n" for k, v in data.items())
-    temp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.", text=False)
     try:
-        os.write(fd, content.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(temp_path, path)
+        try:
+            os.chmod(temp_path, 0o600)
+            os.write(fd, content.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp_path, path)
+    except Exception:
+        with suppress(OSError):
+            Path(temp_path).unlink(missing_ok=True)
+        raise
 
 
 def load_secrets() -> Dict[str, str]:
@@ -101,6 +108,35 @@ def load_secrets() -> Dict[str, str]:
     return secrets
 
 
+def _apply_secret_updates(existing: Dict[str, str], data: Dict[str, Optional[str]]) -> None:
+    """Update or remove allowed secret entries inside ``existing`` in place."""
+    for key, value in data.items():
+        if not _is_allowed_secret_key(key):
+            continue
+        if value is None:
+            existing.pop(key, None)
+        else:
+            existing[key] = str(value)
+
+
+def _sync_secrets_environ(data: Dict[str, Optional[str]]) -> None:
+    """Propagate persisted secret additions/deletions to ``os.environ``."""
+    for key, value in data.items():
+        if not _is_allowed_secret_key(key):
+            continue
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(value)
+
+
+def _invalidate_settings_cache() -> None:
+    """Clear the cached Settings instance after secret mutations."""
+    with suppress(Exception):
+        import teshq.config.settings as settings_mod
+        settings_mod._settings_cache = None
+
+
 def save_secrets(data: Dict[str, Optional[str]]) -> bool:
     """
     Persist the allowed secret keys to the local secrets file (~/.teshq/.teshq.env).
@@ -116,16 +152,10 @@ def save_secrets(data: Dict[str, Optional[str]]) -> bool:
     """
     try:
         existing = _read_env_file(SECRETS_FILE)
-
-        for key, value in data.items():
-            if not _is_allowed_secret_key(key):
-                continue
-            if value is None:
-                existing.pop(key, None)
-            else:
-                existing[key] = str(value)
-
+        _apply_secret_updates(existing, data)
         _write_env_file(SECRETS_FILE, existing)
+        _sync_secrets_environ(data)
+        _invalidate_settings_cache()
         return True
     except OSError as exc:
         # Avoid crashing the CLI; caller can surface the error

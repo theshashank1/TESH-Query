@@ -442,32 +442,31 @@ class CommandBlock:
 
         # ── SQL ───────────────────────────────────────────────────────
         if self._sql:
+            dialect_label = self._dialect.upper()
+            sql_header = Text()
+            sql_header.append("  SQL", style=f"bold {Colors.SQL_ACCENT}")
+            sql_header.append(f" {Icons.separator()} ", style=Colors.TEXT_GHOST)
+            sql_header.append(dialect_label, style=Colors.TEXT_MUTED)
+            parts.append(sql_header)
+
             sql_syntax = Syntax(
                 self._sql,
                 "sql",
-                theme="monokai",
+                theme="nord",
                 line_numbers=self._sql.count("\n") > 4,
                 word_wrap=True,
-                padding=(0, 1),
+                padding=(0, 2),
+                background_color="default",
             )
-            dialect_label = self._dialect.upper()
-            sql_panel = Panel(
-                sql_syntax,
-                title=f"[{Colors.TEXT_TERTIARY}]SQL[/{Colors.TEXT_TERTIARY}]",
-                title_align="left",
-                subtitle=f"[{Colors.TEXT_MUTED}]{dialect_label}[/{Colors.TEXT_MUTED}]",
-                subtitle_align="right",
-                border_style=Colors.BORDER_SUBTLE,
-                box=ROUNDED_BOX,
-                padding=Spacing.COMPACT,
-            )
-            parts.append(sql_panel)
+            parts.append(sql_syntax)
 
             # Parameters
             if self._parameters:
+                from rich.markup import escape as _escape_markup
+
                 param_strs = [
-                    f"[{Colors.TEXT_MUTED}]{k}[/{Colors.TEXT_MUTED}]="
-                    f"[{Colors.PRIMARY_HOVER}]{repr(v)}[/{Colors.PRIMARY_HOVER}]"
+                    f"[{Colors.TEXT_MUTED}]{_escape_markup(str(k))}[/{Colors.TEXT_MUTED}]="
+                    f"[{Colors.PRIMARY_HOVER}]{_escape_markup(repr(v))}[/{Colors.PRIMARY_HOVER}]"
                     for k, v in self._parameters.items()
                 ]
                 params_text = Text.from_markup(
@@ -509,7 +508,7 @@ class CommandBlock:
         # ── Compose block ─────────────────────────────────────────────
         border_color = Colors.BORDER_DEFAULT if self._success else Colors.ERROR_DIM
         block_title = (
-            f"[{Colors.PRIMARY}]⟡[/{Colors.PRIMARY}] [{Colors.TEXT_MUTED}]#{self.number}[/{Colors.TEXT_MUTED}]"
+            f"[{Colors.PRIMARY}]◆[/{Colors.PRIMARY}] [{Colors.TEXT_MUTED}]#{self.number}[/{Colors.TEXT_MUTED}]"
             if self._success
             else f"[{Colors.ERROR}]✗[/{Colors.ERROR}] [{Colors.TEXT_MUTED}]#{self.number}[/{Colors.TEXT_MUTED}]"
         )

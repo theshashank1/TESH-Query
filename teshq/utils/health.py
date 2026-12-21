@@ -8,11 +8,9 @@ and configuration validity using a modular, decorator-based approach.
 import functools
 import time
 from enum import Enum
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
 
 from teshq.config.loader import get_database_url
 from teshq.utils.logging import logger
@@ -61,8 +59,51 @@ class HealthCheckResult(BaseModel):
 class HealthChecker:
     """Comprehensive and modular health check system."""
 
-    def __init__(self, checks_to_run: Dict[str, Callable] = None):
-        self.check_functions = checks_to_run if checks_to_run is not None else _health_checks
+    def __init__(
+        self,
+        checks_to_run: Dict[str, Callable] = None,
+        connection_name: Optional[str] = None,
+        all_connections: bool = False,
+    ):
+        self.connection_name = connection_name
+        self.all_connections = all_connections
+        if checks_to_run is not None:
+            self.check_functions = checks_to_run
+        elif connection_name or all_connections:
+            self.check_functions = self._build_targeted_checks()
+        else:
+            self.check_functions = _health_checks
+
+    def _build_targeted_checks(self) -> Dict[str, Callable]:
+        """Build health check map scoped to named multi-database connection(s)."""
+        from teshq.core.connection import connection_manager, parse_connection_names
+
+        checks: Dict[str, Callable] = {}
+        try:
+            names = parse_connection_names(self.connection_name, all_connections=self.all_connections)
+        except KeyError as exc:
+            msg = str(exc)
+            return {
+                "configuration": check_configuration,
+                "database_connectivity": lambda m=msg: (HealthStatus.UNHEALTHY, m, {}),
+                "api_connectivity": check_api_connectivity,
+            }
+
+        first_url = connection_manager.get_named_connection(names[0]).db_url
+        checks["configuration"] = lambda u=first_url: check_configuration(database_url_override=u)
+        checks["api_connectivity"] = check_api_connectivity
+
+        for conn_name in names:
+            def _make_check(name: str) -> Callable:
+                def _check() -> Tuple[HealthStatus, str, Dict[str, Any]]:
+                    ok, message = connection_manager.test_named_connection(name)
+                    if ok:
+                        return HealthStatus.HEALTHY, message, {"connection": name}
+                    return HealthStatus.UNHEALTHY, message, {"connection": name}
+                return _check
+
+            checks[f"database:{conn_name}"] = _make_check(conn_name)
+        return checks
 
     def run_all_checks(self) -> Dict[str, Any]:
         """Run all registered health checks and return a comprehensive status report."""
@@ -132,20 +173,74 @@ class HealthChecker:
         }
 
 
+def _resolve_database_url() -> str:
+    """Resolve active database URL from settings or named default connection."""
+    database_url = get_database_url()
+    if database_url:
+        return database_url
+    try:
+        from teshq.core.connection import connection_manager
+        return connection_manager.get_named_connection(None).db_url or ""
+    except Exception:
+        return ""
+
+
+def _validate_local_provider_health(llm_cfg: Dict[str, Any]) -> Tuple[List[str], bool, str]:
+    """Validate local GGUF runtime availability and model path resolution."""
+    import importlib.util
+    from pathlib import Path
+    from teshq.config.paths import TESHQ_DIR
+
+    issues: List[str] = []
+    local_path = llm_cfg.get("local_model_path")
+    if importlib.util.find_spec("llama_cpp") is None:
+        issues.append("llama-cpp-python is not installed (run: pip install 'teshq[local]')")
+
+    models_dir = TESHQ_DIR / "models"
+    resolved_local = bool(local_path and Path(local_path).expanduser().exists())
+    has_downloaded = models_dir.exists() and any(models_dir.glob("*.gguf"))
+    if local_path and not resolved_local:
+        issues.append(f"Local GGUF model path does not exist: {local_path}")
+    elif not resolved_local and not has_downloaded:
+        issues.append("No local GGUF model found (set LOCAL_MODEL_PATH or run 'teshq model download')")
+    return issues, (resolved_local or has_downloaded), str(local_path or "local-gguf")
+
+
+def _validate_provider_health(provider: str, llm_cfg: Dict[str, Any]) -> Tuple[List[str], bool, str]:
+    """Validate active LLM provider configuration fields and return (issues, ready_flag, model_label)."""
+    if provider == "local":
+        return _validate_local_provider_health(llm_cfg)
+
+    issues: List[str] = []
+    api_key = llm_cfg.get("api_key")
+    model = llm_cfg.get("model_name") or "(not set)"
+
+    if provider == "azure":
+        required = (
+            (api_key, "Azure OpenAI API Key (AZURE_OPENAI_API_KEY) is not configured"),
+            (llm_cfg.get("azure_endpoint"), "Azure OpenAI Endpoint (AZURE_OPENAI_ENDPOINT) is not configured"),
+            (llm_cfg.get("azure_deployment"), "Azure OpenAI Deployment (AZURE_OPENAI_DEPLOYMENT) is not configured"),
+        )
+        for val, msg in required:
+            if not val:
+                issues.append(msg)
+        return issues, all(val for val, _ in required), model
+
+    if not api_key:
+        issues.append("Gemini API Key is not configured")
+    else:
+        is_valid, msg = ConfigValidator.validate_gemini_api_key(api_key)
+        if not is_valid:
+            issues.append(f"Gemini API Key: {msg}")
+    return issues, bool(api_key), model
+
+
 @health_check("configuration")
-def check_configuration() -> Tuple[HealthStatus, str, Dict[str, Any]]:
-    """Validates that all necessary configurations are present and correctly formatted."""
+def check_configuration(database_url_override: Optional[str] = None) -> Tuple[HealthStatus, str, Dict[str, Any]]:
+    """Validate that required database and LLM configuration entries are present and valid."""
     from teshq.config.loader import get_llm_config
 
-    database_url = get_database_url()
-    if not database_url:
-        try:
-            from teshq.core.connection import connection_manager
-            default_conn = connection_manager.get_named_connection(None)
-            database_url = default_conn.db_url
-        except Exception:
-            pass
-
+    database_url = database_url_override or _resolve_database_url()
     issues: List[str] = []
 
     if not database_url:
@@ -155,32 +250,10 @@ def check_configuration() -> Tuple[HealthStatus, str, Dict[str, Any]]:
         if not is_valid:
             issues.append(f"Database URL: {msg}")
 
-    # Check LLM credentials based on the configured provider
     llm_cfg = get_llm_config()
     provider = llm_cfg.get("provider", "google")
-    api_key = llm_cfg.get("api_key")
-    model = llm_cfg.get("model_name") or "(not set)"
-
-    if provider == "azure":
-        azure_key = api_key
-        azure_endpoint = llm_cfg.get("azure_endpoint")
-        azure_deployment = llm_cfg.get("azure_deployment")
-        if not azure_key:
-            issues.append("Azure OpenAI API Key (AZURE_OPENAI_API_KEY) is not configured")
-        if not azure_endpoint:
-            issues.append("Azure OpenAI Endpoint (AZURE_OPENAI_ENDPOINT) is not configured")
-        if not azure_deployment:
-            issues.append("Azure OpenAI Deployment (AZURE_OPENAI_DEPLOYMENT) is not configured")
-        api_key_configured = bool(azure_key and azure_endpoint and azure_deployment)
-    else:
-        gemini_api_key = api_key
-        if not gemini_api_key:
-            issues.append("Gemini API Key is not configured")
-        else:
-            is_valid, msg = ConfigValidator.validate_gemini_api_key(gemini_api_key)
-            if not is_valid:
-                issues.append(f"Gemini API Key: {msg}")
-        api_key_configured = bool(gemini_api_key)
+    provider_issues, api_key_configured, model = _validate_provider_health(provider, llm_cfg)
+    issues.extend(provider_issues)
 
     details = {
         "provider": provider,
@@ -189,7 +262,6 @@ def check_configuration() -> Tuple[HealthStatus, str, Dict[str, Any]]:
         "model": model,
         "issues": issues,
     }
-
     if issues:
         return HealthStatus.UNHEALTHY, f"Configuration has critical issues: {'; '.join(issues)}", details
     return HealthStatus.HEALTHY, "Configuration is valid and complete", details
@@ -197,40 +269,28 @@ def check_configuration() -> Tuple[HealthStatus, str, Dict[str, Any]]:
 
 @health_check("database_connectivity")
 def check_database_connectivity() -> Tuple[HealthStatus, str, Dict[str, Any]]:
-    """Checks the ability to connect to the database and execute a simple query."""
-    database_url = get_database_url()
-    if not database_url:
-        try:
-            from teshq.core.connection import connection_manager
-            default_conn = connection_manager.get_named_connection(None)
-            database_url = default_conn.db_url
-        except Exception:
-            pass
-
+    """Check the ability to connect to the database and execute a probe query."""
+    database_url = _resolve_database_url()
     if not database_url:
         return HealthStatus.UNHEALTHY, "Database URL not configured", {"error": "No database URL"}
 
+    from teshq.core.connectors import UnifiedDatabaseConnector
+    from teshq.core.connection import mask_database_url
+
     try:
-        engine = create_engine(database_url)
-        with engine.connect() as connection:
-            result = connection.execute(text("SELECT 1"))
-            if result.scalar() != 1:
-                return (
-                    HealthStatus.UNHEALTHY,
-                    "Database query returned unexpected result.",
-                    {"query": "SELECT 1"},
-                )
-    except SQLAlchemyError as e:
-        return (
-            HealthStatus.UNHEALTHY,
-            f"Database connection failed: {e}",
-            {"error_type": type(e).__name__, "error_message": str(e)},
-        )
+        is_ok, message = UnifiedDatabaseConnector.test_connection(database_url)
+        if not is_ok:
+            return (
+                HealthStatus.UNHEALTHY,
+                mask_database_url(message),
+                {"database_url": mask_database_url(database_url)},
+            )
     except Exception as e:
+        safe_err = mask_database_url(str(e))
         return (
             HealthStatus.UNHEALTHY,
-            f"An unexpected error occurred during database check: {e}",
-            {"error_type": type(e).__name__, "error_message": str(e)},
+            f"An unexpected error occurred during database check: {safe_err}",
+            {"error_type": type(e).__name__, "error_message": safe_err},
         )
 
     return HealthStatus.HEALTHY, "Database connection is healthy and responsive", {}
@@ -239,68 +299,52 @@ def check_database_connectivity() -> Tuple[HealthStatus, str, Dict[str, Any]]:
 @health_check("api_connectivity")
 def check_api_connectivity() -> Tuple[HealthStatus, str, Dict[str, Any]]:
     """Checks LLM API connectivity with bounded timeout."""
-    import threading
     from teshq.config.loader import get_llm_config
+    from teshq.core.validation import probe_cloud_llm
 
     llm_cfg = get_llm_config()
-    provider = llm_cfg.get("provider", "google")
+    provider = (llm_cfg.get("provider") or "google").lower()
     api_key = llm_cfg.get("api_key")
 
-    # Guard: no credentials for the active provider
-    if not api_key:
-        msg = f"{provider.capitalize()} API key not configured; LLM features unavailable"
-        return HealthStatus.DEGRADED, msg, {"api_configured": False}
+    if provider == "local":
+        import importlib.util
+        from pathlib import Path
+        from teshq.config.paths import TESHQ_DIR
 
-    try:
-        import logging
-        logging.getLogger("langchain_google_genai").setLevel(logging.CRITICAL)
-
-        from teshq.core.llm_factory import build_llm_from_config
-        from langchain_core.messages import HumanMessage
-
-        llm = build_llm_from_config()
-
-        result_holder = []
-        error_holder = []
-
-        def worker():
-            try:
-                llm.invoke([HumanMessage(content="ping")])
-                result_holder.append(True)
-            except Exception as exc:
-                error_holder.append(exc)
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        t.join(timeout=4.5)
-
-        if result_holder:
-            details = {"api_configured": True, "provider": provider, "initialization_successful": True}
-            return HealthStatus.HEALTHY, f"API connectivity is healthy ({provider})", details
-        elif error_holder:
-            exc = error_holder[0]
-            exc_str = str(exc)
-            if "429" in exc_str or "ResourceExhausted" in exc_str or "quota" in exc_str.lower():
-                err_msg = "API quota exceeded (429: free tier limit reached). Check billing/plan."
-            elif "401" in exc_str or "403" in exc_str or "invalid" in exc_str.lower():
-                err_msg = f"API authentication failed: Invalid {provider.capitalize()} API key"
-            else:
-                err_msg = f"API connectivity check failed: {exc_str[:80]}"
-            return HealthStatus.DEGRADED, err_msg, {
-                "api_configured": True, "provider": provider, "error": exc_str
+        if importlib.util.find_spec("llama_cpp") is None:
+            return HealthStatus.DEGRADED, "Local LLM runtime (llama-cpp-python) is not installed", {
+                "provider": "local",
+                "offline": True,
+                "ready": False,
             }
-        else:
-            return HealthStatus.DEGRADED, f"API connectivity timed out ({provider})", {
-                "api_configured": True, "provider": provider, "error": "Timeout"
+        local_path = llm_cfg.get("local_model_path")
+        models_dir = TESHQ_DIR / "models"
+        has_model = bool(
+            (local_path and Path(local_path).expanduser().exists())
+            or (models_dir.exists() and any(models_dir.glob("*.gguf")))
+        )
+        if not has_model:
+            return HealthStatus.DEGRADED, "Local GGUF model not downloaded (run: teshq model download)", {
+                "provider": "local",
+                "offline": True,
+                "ready": False,
             }
-    except ImportError as e:
-        return HealthStatus.DEGRADED, f"LLM dependency missing: {e}", {
-            "api_configured": True, "provider": provider, "error": str(e)
+        return HealthStatus.HEALTHY, "Local offline inference runtime is ready", {
+            "provider": "local",
+            "offline": True,
+            "ready": True,
         }
-    except Exception as e:
-        return HealthStatus.DEGRADED, f"API connectivity check failed: {e}", {
-            "api_configured": True, "provider": provider, "error": str(e)
-        }
+
+    ok, msg, details = probe_cloud_llm(
+        provider=provider,
+        api_key=api_key,
+        model_name=llm_cfg.get("model_name"),
+        azure_endpoint=llm_cfg.get("azure_endpoint"),
+        azure_deployment=llm_cfg.get("azure_deployment"),
+        azure_api_version=llm_cfg.get("azure_api_version"),
+        timeout=12.0,
+    )
+    return (HealthStatus.HEALTHY if ok else HealthStatus.DEGRADED), msg, details
 
 
 if __name__ == "__main__":

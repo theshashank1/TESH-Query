@@ -5,13 +5,18 @@ This module provides standardized output formatting and data processing
 to ensure consistency between different interfaces.
 """
 
+from __future__ import annotations
+
+from contextlib import suppress
 import json
 import math
+import os
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class OutputFormatter:
@@ -66,6 +71,8 @@ class OutputFormatter:
         """
         if normalize:
             results = OutputFormatter.normalize_results(results)
+
+        import pandas as pd
 
         if not results:
             return pd.DataFrame()
@@ -314,14 +321,19 @@ class QueryResult:
         categorical_cols = []
         datetime_cols = []
 
-        for col_name, val in first_row.items():
+        sample_rows = self._normalized_results[:50]
+        for col_name in first_row.keys():
+            val = next(
+                (r.get(col_name) for r in sample_rows if r.get(col_name) is not None),
+                None,
+            )
             col_type = "string"
-            if isinstance(val, (int, float)):
-                col_type = "numeric"
-                numeric_cols.append(col_name)
-            elif isinstance(val, bool):
+            if isinstance(val, bool):
                 col_type = "boolean"
                 categorical_cols.append(col_name)
+            elif isinstance(val, (int, float)):
+                col_type = "numeric"
+                numeric_cols.append(col_name)
             elif val is not None and any(kw in col_name.lower() for kw in ("date", "time", "created_at", "updated_at")):
                 col_type = "datetime"
                 datetime_cols.append(col_name)
@@ -366,16 +378,23 @@ class QueryResult:
 
     def to_parquet(self, path: Union[str, Path], **kwargs: Any) -> str:
         """Export results to an Apache Parquet file."""
+        from teshq.utils.save import save_to_parquet
+
         target = str(path)
-        self.dataframe.to_parquet(target, index=False, **kwargs)
+        save_to_parquet(self.dataframe, target, index=False, **kwargs)
         return target
 
     def to_jsonl(self, path: Union[str, Path]) -> str:
-        """Export results to a line-delimited JSON (JSONL) file."""
+        """Export results to a line-delimited JSON (JSONL) file with 0o600 permissions."""
         target = str(path)
+        parent_dir = os.path.dirname(target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             for row in self._normalized_results:
                 f.write(json.dumps(row, default=str) + "\n")
+        with suppress(OSError):
+            os.chmod(target, 0o600)
         return target
 
     def to_dict(self, include_sql: bool = False) -> Union[List[Dict[str, Any]], Dict[str, Any]]:

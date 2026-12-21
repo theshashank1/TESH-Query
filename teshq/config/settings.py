@@ -11,6 +11,8 @@ Priority (highest → lowest):
 from __future__ import annotations
 
 import os
+import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -19,6 +21,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from teshq.config.paths import CONFIG_FILE, SECRETS_FILE, ensure_teshq_dir
+from teshq.config.secrets import _read_env_file, _write_env_file
 
 # ---------------------------------------------------------------------------
 # Keys that are secrets (go to .env) vs general settings (go to config.yaml)
@@ -232,61 +235,70 @@ def get_settings(reload: bool = False) -> Settings:
 # Save helpers (write back to disk)
 # ---------------------------------------------------------------------------
 
-def save_secret(key: str, value: str) -> bool:
-    """
-    Persist a single secret key=value to ~/.teshq/.env.
+def _invalidate_settings_cache() -> None:
+    """Clear cached Settings so subsequent reads pick up persisted mutations."""
+    global _settings_cache
+    _settings_cache = None
 
-    Reads the existing file, updates the key, and rewrites — so other
-    secrets are not lost.
+
+def _read_yaml_settings(path: Path, yaml_mod: Any) -> Dict[str, Any]:
+    """Read existing YAML configuration mapping if present and valid."""
+    if not path.exists():
+        return {}
+    with suppress(Exception):
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = yaml_mod.safe_load(fh)
+            if isinstance(loaded, dict):
+                return loaded
+    return {}
+
+
+def _write_yaml_settings(path: Path, data: Dict[str, Any], yaml_mod: Any) -> None:
+    """Atomically write settings YAML to disk."""
+    ensure_teshq_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_file = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(temp_file, "w", encoding="utf-8") as fh:
+            yaml_mod.safe_dump(data, fh, default_flow_style=False, sort_keys=True)
+        os.replace(temp_file, path)
+    except Exception:
+        with suppress(OSError):
+            temp_file.unlink(missing_ok=True)
+        raise
+
+
+def save_secret(key: str, value: Optional[str]) -> bool:
     """
-    import re
-    # Validate key: must be safe env-var name
-    if not re.match(r'^[A-Z_][A-Z0-9_]*$', key):
+    Persist or remove a single secret key=value in ``SECRETS_FILE``.
+
+    Reads the existing file, updates or removes the key, and rewrites atomically
+    so other secrets are preserved.
+    """
+    if not re.match(r"^[A-Z_][A-Z0-9_]*$", key):
         print(f"Warning: invalid secret key '{key}' — skipping.")
         return False
-    # Validate value: no newlines
-    if isinstance(value, str) and ('\n' in value or '\r' in value):
+    if isinstance(value, str) and ("\n" in value or "\r" in value):
         print(f"Warning: secret value for '{key}' contains newlines — rejecting.")
         return False
-    ensure_teshq_dir()
-    env_vars: Dict[str, str] = {}
+    if value is None and not SECRETS_FILE.exists():
+        os.environ.pop(key, None)
+        _invalidate_settings_cache()
+        return True
 
-    if SECRETS_FILE.exists():
-        for line in SECRETS_FILE.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if "=" in line and not line.startswith("#"):
-                k, _, v = line.partition("=")
-                # Strip surrounding quotes from parsed values
-                v = v.strip()
-                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-                    v = v[1:-1]
-                env_vars[k.strip()] = v
-
-    env_vars[key] = value
+    env_vars = _read_env_file(SECRETS_FILE)
+    if value is None:
+        env_vars.pop(key, None)
+    else:
+        env_vars[key] = str(value)
 
     try:
-        content = "\n".join(f"{k}={v}" for k, v in env_vars.items()) + "\n"
-
-        # Write atomically using a temporary file
-        import os as _os
-        import tempfile as _tempfile
-
-        # Create a temp file in the same directory to ensure it's on the same filesystem
-        fd, temp_path = _tempfile.mkstemp(dir=str(SECRETS_FILE.parent), prefix=".teshq.env.tmp.", text=False)
-        try:
-            # Write with restrictive permissions
-            _os.chmod(temp_path, 0o600)
-            _os.write(fd, content.encode("utf-8"))
-            _os.fsync(fd)
-        finally:
-            _os.close(fd)
-
-        # Atomically replace the original file
-        _os.replace(temp_path, str(SECRETS_FILE))
-
-        os.environ[key] = value    # update current process too
-        global _settings_cache
-        _settings_cache = None     # invalidate cache
+        _write_env_file(SECRETS_FILE, env_vars)
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(value)
+        _invalidate_settings_cache()
         return True
     except OSError as exc:
         print(f"Warning: could not save secret to {SECRETS_FILE}: {exc}")
@@ -295,37 +307,29 @@ def save_secret(key: str, value: str) -> bool:
 
 def save_setting(key: str, value: Any) -> bool:
     """
-    Persist a single non-secret setting to ~/.teshq/config.yaml.
+    Persist or remove a single non-secret setting in ``CONFIG_FILE``.
     """
-    # Validate key against allowlist to prevent YAML injection
     if key not in SETTINGS_KEYS:
         print(f"Warning: '{key}' is not an allowed settings key — skipping.")
         return False
-    ensure_teshq_dir()
+    if value is None and not CONFIG_FILE.exists():
+        _invalidate_settings_cache()
+        return True
     try:
         import yaml
     except ImportError:
         print("Warning: pyyaml is required to save settings.")
         return False
 
-    existing: Dict[str, Any] = {}
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-                loaded = yaml.safe_load(fh)
-                existing = loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            pass
-
-    existing[key] = str(value) if isinstance(value, Path) else value
+    existing = _read_yaml_settings(CONFIG_FILE, yaml)
+    if value is None:
+        existing.pop(key, None)
+    else:
+        existing[key] = str(value) if isinstance(value, Path) else value
 
     try:
-        temp_file = CONFIG_FILE.with_name(f".{CONFIG_FILE.name}.tmp.{os.getpid()}")
-        with open(temp_file, "w", encoding="utf-8") as fh:
-            yaml.safe_dump(existing, fh, default_flow_style=False, sort_keys=True)
-        os.replace(temp_file, CONFIG_FILE)
-        global _settings_cache
-        _settings_cache = None  # invalidate cache
+        _write_yaml_settings(CONFIG_FILE, existing, yaml)
+        _invalidate_settings_cache()
         return True
     except OSError as exc:
         print(f"Warning: could not save setting to {CONFIG_FILE}: {exc}")
